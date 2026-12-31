@@ -300,9 +300,25 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
     const auto out_sync_pin = enc->encode(req, ctx.stream.get());
     TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
     assert_bit_exact(out_resident, out_sync_pin);
+    const auto vis_pageable = enc->encode_vision(imgs, ctx.stream.get());
+    TELA_TEST_CHECK(vis_pageable.rows > 0 && vis_pageable.dim == cfg.hidden);
+    TELA_TEST_EQ(enc->vram_bytes(), 0u);
     enc->evict();
   }
-  std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot bit-exact\n");
+  std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot + pageable vision bit-exact\n");
+
+  {
+    enc->set_vram_budget(0u);
+    (void)enc->encode(req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->vram_bytes() > 0u);
+    enc->set_vram_budget(db_budget);
+    (void)enc->encode(req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->vram_bytes() > 0u);
+    const auto vis_after_warm = enc->encode_vision(imgs, ctx.stream.get());
+    TELA_TEST_CHECK(vis_after_warm.rows > 0 && vis_after_warm.dim == cfg.hidden);
+    TELA_TEST_EQ(enc->vram_bytes(), 0u);
+  }
+  std::printf("PASS qwen35 encode_vision evicts warm LM weights when vision exceeds remaining budget\n");
 
   enc->set_vram_budget(db_budget);
   {
