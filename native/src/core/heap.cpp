@@ -313,6 +313,11 @@ void Heap::reserve_impl(std::size_t bytes, bool is_explicit_hint) {
 }
 
 std::size_t Heap::ensure_granularity() {
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (!device_supports_vmm(dev)) return k_fallback_granularity_bytes;
+  }
   ensure_reserved();
   return granularity_;
 }
@@ -328,14 +333,13 @@ void Heap::ensure_reserved() {
   }
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
-  const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
   if (!device_supports_vmm(dev)) {
-    reserve_impl(
-        std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20),
-        false);
+    const std::size_t usable_vram = vram::usable_bytes(dev, 0, 0, 0);
+    reserve_impl(heap_default_reserve_bytes(false, 0u, usable_vram, 0u), false);
     return;
   }
-  reserve_impl(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30),
+  const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
+  reserve_impl(heap_default_reserve_bytes(true, vram.total_bytes, vram.free_bytes, os::host_mem_info().total_bytes),
                false);
 }
 
@@ -343,10 +347,29 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
   if (target_bytes == 0) return;
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::grow while parked or partially unmapped");
-  if (is_fallback_ && base_ == 0) reserve_impl(target_bytes, false);
-  else ensure_reserved();
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (is_fallback_ || !device_supports_vmm(dev)) {
+      reserve_impl(target_bytes, false);
+    } else {
+      ensure_reserved();
+    }
+  } else {
+    ensure_reserved();
+  }
   if (is_fallback_) {
-    if (target_bytes > reserved_) throw std::bad_alloc();
+    if (target_bytes > reserved_) {
+      if (used_ == 0) {
+        gpu::DeviceGuard dg(device_);
+        fallback_buf_.resize(target_bytes);
+        base_ = reinterpret_cast<std::uintptr_t>(fallback_buf_.at(0));
+        reserved_ = target_bytes;
+        reserve_hint_bytes_ = 0;
+      } else {
+        throw std::bad_alloc();
+      }
+    }
     mapped_ = std::max(mapped_, target_bytes);
     virtual_mapped_ = mapped_;
     return;
@@ -492,7 +515,19 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align, bool commit, const 
   if (!is_pow2(align)) throw std::invalid_argument(std::string("Heap::") + op + ": alignment must be a power of two");
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error(std::string("Heap::") + op + " while parked or partially unmapped");
-  ensure_reserved();
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (!device_supports_vmm(dev)) {
+      const std::size_t need =
+          align <= k_fallback_granularity_bytes ? checked::align_up(bytes, align) : checked::add(bytes, align);
+      reserve_impl(need, false);
+    } else {
+      ensure_reserved();
+    }
+  } else {
+    ensure_reserved();
+  }
 
   const std::size_t offset = round_up(base_ + used_, align) - base_;
   if (bytes > reserved_ || offset > reserved_ - bytes) throw std::bad_alloc();

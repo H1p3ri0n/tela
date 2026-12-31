@@ -2372,11 +2372,36 @@ int main(int argc, char** argv) {
         for (const char* bad_g : {"guidance=", "guidance=unknown", "guidance=zero-star,apg", "guidance=linear,zero-star",
                                   "guidance=tcfg,tcfg", "guidance=norm=0.5,norm=0.8", "guidance=zero-star,",
                                   "guidance=,tcfg", "guidance=off,tcfg", "guidance=apg:1:-1:0", "guidance=norm=-0.5",
-                                  "guidance=norm=1.0:bad"})
+                                  "guidance=norm=1.0:bad", "guidance=apg:nan", "guidance=apg:1:nan",
+                                  "guidance=apg:1:5:nan", "guidance=apg:inf", "guidance=norm=nan",
+                                  "guidance=norm=inf"})
           require_param_err(bad_g, "guidance");
         for (const char* bad_s : {"slg=", "slg=50", "slg=9..7", "slg=7,,8", "slg=off:scale=2", "slg=7:scale=1:scale=2",
-                                  "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:"})
+                                  "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:",
+                                  "slg=0:scale=nan", "slg=7:scale=inf", "slg=0:range=nan..0.5", "slg=7:rescale=nan"})
           require_param_err(bad_s, "slg");
+        for (const char* bad_k : {"knots=nan,0", "knots=1.0,nan,0.0", "knots=1,nan", "knots=inf,0", "knots=1,0.5,0.5,0"})
+          require_param_err(bad_k, "knots");
+
+        require(engine::classify_media_extension(".png") == engine::MediaKind::image &&
+                    engine::classify_media_extension(".jpg") == engine::MediaKind::image &&
+                    engine::classify_media_extension(".jpeg") == engine::MediaKind::image &&
+                    engine::classify_media_extension(".webp") == engine::MediaKind::image &&
+                    engine::classify_media_extension(".bmp") == engine::MediaKind::image &&
+                    engine::classify_media_extension(".mp4") == engine::MediaKind::video &&
+                    engine::classify_media_extension(".mov") == engine::MediaKind::video &&
+                    engine::classify_media_extension(".mkv") == engine::MediaKind::video &&
+                    engine::classify_media_extension(".webm") == engine::MediaKind::video &&
+                    engine::classify_media_extension(".avi") == engine::MediaKind::video &&
+                    engine::classify_media_extension(".safetensors") == engine::MediaKind::latent &&
+                    engine::classify_media_extension(".gif") == engine::MediaKind::unknown &&
+                    engine::classify_media_extension("") == engine::MediaKind::unknown &&
+                    engine::classify_media_path("FRAME.PNG") == engine::MediaKind::image &&
+                    engine::classify_media_path("FRAME.BMP") == engine::MediaKind::image &&
+                    engine::classify_media_path("CLIP.MP4") == engine::MediaKind::video &&
+                    engine::classify_media_path("LATENT.SAFETENSORS") == engine::MediaKind::latent &&
+                    engine::classify_media_path("README.TXT") == engine::MediaKind::unknown,
+                "engine::classify_media_extension/path unifies all 4 MediaKind variants and uppercase paths");
 
         const std::vector<std::string_view> ext_default = {"extend=prev.mp4"};
         const model::Options ext_def_parsed = model::parse(ext_default);
