@@ -912,6 +912,37 @@ const seppia::text::Tokenizer* Encoder::tokenizer() const noexcept {
 }
 std::size_t Encoder::vram_bytes() const noexcept { return impl_ ? impl_->vram_bytes() : 0u; }
 
+namespace {
+
+std::size_t plan_pin_bytes(const detail::ModelPlan& p) noexcept {
+  const std::size_t final_norm_b = p.has_final_norm ? round_up(p.final_norm.count * sizeof(float), 256u) : 0u;
+  const std::size_t stage0 = std::max(p.max_layer_bytes, final_norm_b);
+  const std::size_t layer_pin = vram::sat_add(stage0, p.max_layer_bytes);
+  const std::size_t vision_pin = p.vision.present ? p.vision.total_bytes : 0u;
+  return std::max(PinnedUploader::staging_pin_bytes(), std::max(layer_pin, vision_pin));
+}
+
+}  // namespace
+
+std::size_t Encoder::pin_bytes() const noexcept {
+  if (!impl_) return 0u;
+  auto pinned_of = [](const std::unique_ptr<Pinned>& p) noexcept -> std::size_t {
+    return (p && p->is_pinned()) ? p->size() : 0u;
+  };
+  const std::size_t live_pin = vram::sat_add(
+      vram::sat_add(pinned_of(impl_->stage_host[0]), pinned_of(impl_->stage_host[1])),
+      vram::sat_add(pinned_of(impl_->embed_host), pinned_of(impl_->vision_io_stage)));
+  return std::max(plan_pin_bytes(impl_->plan), live_pin);
+}
+
+std::size_t Encoder::estimate_pin_bytes(const fs::path& checkpoint, const fs::path& config_json) {
+  if (checkpoint.empty()) return PinnedUploader::staging_pin_bytes();
+  const checkpoint::Meta meta = checkpoint::probe(checkpoint);
+  const Config cfg = Config::probe(meta, config_json);
+  const detail::ModelPlan plan = detail::build_model_plan(meta, cfg, cfg.num_layers);
+  return plan_pin_bytes(plan);
+}
+
 void Encoder::set_vram_budget(std::size_t bytes) {
   if (!impl_) return;
   if (impl_->vram_budget_bytes != bytes) {
