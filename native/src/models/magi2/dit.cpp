@@ -1573,7 +1573,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           auto pair_tok_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
-          auto act_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
 
           smoe::RouteWork swork{};
           swork.counts = counts_d.data;
@@ -1603,6 +1602,18 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const auto head_scope = c.scope();
             const bool hoist_w13 = (eff_s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
             const bool hoist_w2 = (eff_s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
+            const bool can_pair_asym = !cap_active && mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8 &&
+                                       mh.expert.asym.gate_up != sw::GateUpLayout::nongated;
+            const kmoe::W4A8FusedPath fused_path =
+                can_pair_asym
+                    ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem, profile_.facts.l2,
+                                                 hoist_w2, mh.expert.asym.w2_is_sym_int4, mh.expert.asym.w2_bits,
+                                                 mh.expert.asym.group_size)
+                    : kmoe::W4A8FusedPath::none;
+            const bool use_fused_i8 = (fused_path != kmoe::W4A8FusedPath::none);
+            const nn::Workspace act_fused =
+                c.alloc_ws(use_fused_i8 ? kmoe::asym_w4a8_fused_act_bytes(sshape, moe_chunk) : 0u);
+            auto act_d = use_fused_i8 ? nn::Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
             const nn::Workspace w13_hoist = c.alloc_ws(hoist_w13 ? kmoe::asym_w4a8_up_unpacked_bytes(sshape) : 0u);
             const nn::Workspace w2_hoist = c.alloc_ws(hoist_w2 ? kmoe::asym_w4a8_down_unpacked_bytes(sshape) : 0u);
             const auto* w13_i8 = static_cast<const std::int8_t*>(w13_hoist.data);
@@ -1646,7 +1657,18 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
                   if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head.data, cnt, stream);
-                  if (hoist_w13) {
+                  if (use_fused_i8) {
+                    const std::size_t q_bytes = kmoe::asym_w4a8_up_act_workspace_bytes(sshape, cnt);
+                    const std::int8_t* up_w13 = w13_i8;
+                    if (!hoist_w13) {
+                      auto* tmp_w13 =
+                          reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(up_ws.data) + q_bytes);
+                      kmoe::unpack_up_asym_w4a8(mh.expert.asym, sshape, tmp_w13, stream);
+                      up_w13 = tmp_w13;
+                    }
+                    kmoe::wgemm_up_asym_w4a8_preunpacked_i8(mh.expert.asym, up_w13, x_up, cnt, swork, act_fused.data,
+                                                            act_fused.bytes, up_ws.data, q_bytes, stream);
+                  } else if (hoist_w13) {
                     const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
                         cnt, top_k, n_exp, d_head, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
                     kmoe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, w13_i8, x_up, cnt, swork, act_d.data,
@@ -1670,20 +1692,49 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   }
                   act_dn = act_rot.data;
                 }
-                const std::size_t dn_ws_b =
-                    hoist_w2 ? kmoe::asym_w4a8_down_act_workspace_bytes(sshape, cnt)
-                             : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                std::size_t dn_ws_b = 0u;
+                switch (fused_path) {
+                  case kmoe::W4A8FusedPath::direct_w4_down:
+                    dn_ws_b = 0u;
+                    break;
+                  case kmoe::W4A8FusedPath::preunpacked:
+                    dn_ws_b = hoist_w2 ? 0u : kmoe::asym_w4a8_down_unpacked_bytes(sshape);
+                    break;
+                  case kmoe::W4A8FusedPath::none:
+                    dn_ws_b = hoist_w2 ? kmoe::asym_w4a8_down_act_workspace_bytes(sshape, cnt)
+                                       : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                    break;
+                }
                 const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
                 if (!measuring) {
                   if (cap_active) hessian_capture_->record_moe_w2(l, h, act_d.data, cnt * top_k, stream);
-                  if (hoist_w2) {
-                    const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
-                        cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
-                    kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
-                                                          dn_ws.data, dn_ws.bytes, stream, tile_path);
-                  } else {
-                    kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
-                                               dn_ws.bytes, stream);
+                  switch (fused_path) {
+                    case kmoe::W4A8FusedPath::direct_w4_down:
+                      kmoe::wgemm_down_asym_w4a8_direct_i8(mh.expert.asym, act_fused.data, act_fused.bytes, cnt, swork,
+                                                           down_d.data, stream);
+                      break;
+                    case kmoe::W4A8FusedPath::preunpacked: {
+                      const std::int8_t* dn_w2 = w2_i8;
+                      if (!hoist_w2) {
+                        auto* tmp_w2 = static_cast<std::int8_t*>(dn_ws.data);
+                        kmoe::unpack_down_asym_w4a8(mh.expert.asym, sshape, tmp_w2, stream);
+                        dn_w2 = tmp_w2;
+                      }
+                      kmoe::wgemm_down_asym_w4a8_preunpacked_i8(mh.expert.asym, dn_w2, act_fused.data, act_fused.bytes,
+                                                               cnt, swork, down_d.data, stream);
+                      break;
+                    }
+                    case kmoe::W4A8FusedPath::none:
+                      if (hoist_w2) {
+                        const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
+                            cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
+                        kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
+                                                              dn_ws.data, dn_ws.bytes, stream, tile_path);
+                      } else {
+                        kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
+                                                   dn_ws.bytes, stream);
+                      }
+                      break;
                   }
                   smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
                                 reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
