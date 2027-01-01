@@ -92,6 +92,71 @@ std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double c
   return total;
 }
 
+std::string sanitize_decode_error(std::string msg, const engine::DecodeBuild& req) {
+  auto replace_all = [&](const std::string& needle, std::string_view replacement) {
+    if (needle.empty()) return;
+    std::size_t pos = 0;
+    while ((pos = msg.find(needle, pos)) != std::string::npos) {
+      msg.replace(pos, needle.size(), replacement);
+      pos += replacement.size();
+    }
+  };
+  for (std::size_t i = 0; i < req.inputs.size(); ++i) {
+    replace_all(parse::utf8_from_path(req.inputs[i].path),
+                "segment " + std::to_string(i));
+  }
+  if (!req.output.empty()) {
+    replace_all(parse::utf8_from_path(req.output), "<output>");
+    if (!req.output.parent_path().empty()) {
+      replace_all(parse::utf8_from_path(req.output.parent_path()), "<work_dir>");
+    }
+  }
+  return msg;
+}
+
+std::vector<std::string> build_decode_startup_options(std::span<const std::string> engine_options,
+                                                      const fs::path& models_dir, int device,
+                                                      const engine::Family* family) {
+  std::vector<std::string> out;
+  bool has_models = false;
+  bool has_device = false;
+  for (const std::string& opt : engine_options) {
+    const auto [raw_k, raw_v, has_eq] = parse::split_pair(opt, true);
+    if (!has_eq) continue;
+    std::string key = ascii_lower(parse::trim(raw_k));
+    std::replace(key.begin(), key.end(), '_', '-');
+    if (key == "models") {
+      has_models = true;
+      out.push_back(opt);
+    } else if (key == "device") {
+      has_device = true;
+      out.push_back(opt);
+    } else if (key == "vram-budget" || key == "ram-budget" || key == "spill-dir") {
+      out.push_back(opt);
+    } else if (key == "quant") {
+      std::string part = ascii_lower(parse::trim(raw_v.substr(0, raw_v.find('='))));
+      std::replace(part.begin(), part.end(), '_', '-');
+      if (family != nullptr && family->decode_spec.quant_part != nullptr &&
+          part == family->decode_spec.quant_part) {
+        out.push_back(opt);
+      }
+    } else if (family != nullptr) {
+      if (const engine::OptionDef* def = find_known_option(key, family);
+          def && def->kind == engine::OptionKind::model_asset && def->model_subdir &&
+          std::string_view(def->model_subdir) == "vae") {
+        out.push_back(opt);
+      }
+    }
+  }
+  if (!has_models && !models_dir.empty()) {
+    out.push_back("models=" + parse::utf8_from_path(models_dir));
+  }
+  if (!has_device) {
+    out.push_back("device=" + std::to_string(device));
+  }
+  return out;
+}
+
 serve::ResidencyInfo to_serve_residency(const engine::ResidencyStatus& rs) noexcept {
   return serve::ResidencyInfo{
       .has_aux_stages = rs.has_aux_stages,
@@ -607,7 +672,20 @@ void CudaServeRuntime::probe_start_free_startup() {
 
 void CudaServeRuntime::cancel_active_engine() noexcept {
   std::lock_guard lk(cancel_mu_);
-  if (eng_ != nullptr) tela_cancel(eng_);
+  if (decode_active_) {
+    decode_cancel_.store(true, std::memory_order_release);
+  } else if (eng_ != nullptr) {
+    tela_cancel(eng_);
+  }
+}
+
+void CudaServeRuntime::park_engine_locked() {
+  if (eng_ == nullptr) {
+    vram_resident_.store(false, std::memory_order_release);
+    return;
+  }
+  if (tela_free_vram(eng_)) throw std::runtime_error(tela_error(eng_));
+  vram_resident_.store(false, std::memory_order_release);
 }
 
 void CudaServeRuntime::close_engine() noexcept {
@@ -955,6 +1033,7 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   backend.log_format = cfg_.log_format;
   backend.preload_codecs = serves_preloaded_codecs(policy_.global_options);
   backend.strict_fastpath = serves_strict_fastpath(policy_.global_options);
+  backend.default_video_encode = cfg_.video_encode;
 
   backend.resolve_spec = [this](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m;
@@ -997,17 +1076,61 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   };
   backend.free_vram = [this]() -> serve::VramInfo {
     std::lock_guard rlk(render_mu_);
-    if (eng_ == nullptr) {
-      vram_resident_.store(false, std::memory_order_release);
-      return query_vram_info(cfg_.device);
-    }
-    if (tela_free_vram(eng_)) throw std::runtime_error(tela_error(eng_));
-    vram_resident_.store(false, std::memory_order_release);
+    park_engine_locked();
     return query_vram_info(cfg_.device);
   };
   backend.cancel_hook = [this] { cancel_active_engine(); };
   backend.render = [this](const RenderSpec& job, const serve::RenderContext& ctx) {
     return execute_render(job, ctx);
+  };
+  backend.decode_latents =
+      [this](const engine::DecodeBuild& req,
+             const serve::RenderContext& ctx) -> engine::DecodeSummary {
+    const fetch::ScopedOffline no_remote_fetch;
+    const engine::DecodeProbe probe =
+        engine::probe_decode_segments(req.inputs, engine::families(), true, false);
+
+    engine::DecodeBuild local_req;
+    local_req.inputs = req.inputs;
+    local_req.output = req.output;
+    local_req.video_encode = req.video_encode;
+    local_req.options =
+        build_decode_startup_options(cfg_.engine_options, models_dir_, cfg_.device, probe.family);
+    local_req.options.insert(local_req.options.end(), req.options.begin(), req.options.end());
+    local_req.cancel = &decode_cancel_;
+
+    const std::string output_ext = ascii_lower(parse::utf8_from_path(local_req.output.extension()));
+    const bool is_gpu_decode = (output_ext != ".safetensors");
+
+    std::lock_guard rlk(render_mu_);
+    if (ctx.check_cancelled()) throw std::runtime_error("cancelled");
+    if (is_gpu_decode && eng_ != nullptr && vram_resident_.load(std::memory_order_acquire)) {
+      park_engine_locked();
+      if (ctx.model_parked != nullptr) {
+        ctx.model_parked->store(true, std::memory_order_release);
+      }
+    }
+    {
+      std::lock_guard clk(cancel_mu_);
+      decode_active_ = true;
+      decode_cancel_.store(false, std::memory_order_release);
+    }
+    const ScopeGuard clear_decode_cancel([&] {
+      std::lock_guard clk(cancel_mu_);
+      decode_active_ = false;
+      decode_cancel_.store(false, std::memory_order_release);
+    });
+    if (ctx.check_cancelled()) {
+      decode_cancel_.store(true, std::memory_order_release);
+      throw std::runtime_error("cancelled");
+    }
+    try {
+      return engine::decode_latents(local_req);
+    } catch (const parse::ValidationError& e) {
+      throw parse::ValidationError(sanitize_decode_error(e.what(), local_req), e.param);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(sanitize_decode_error(e.what(), local_req));
+    }
   };
   return backend;
 }
