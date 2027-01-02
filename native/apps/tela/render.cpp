@@ -627,6 +627,21 @@ std::string asset_stem(std::string_view spec) {
   return parse::utf8_from_path(parse::path_from_utf8(spec.substr(0, colon)).stem());
 }
 
+RenderTiming make_render_timing(double render_s, double encode_ms, double sample_ms, double decode_ms,
+                                const engine::RenderMeta& meta) {
+  return RenderTiming{
+      .render_s = render_s,
+      .encode_ms = encode_ms,
+      .sample_ms = sample_ms,
+      .decode_ms = decode_ms,
+      .gpu = meta.gpu,
+  };
+}
+
+std::string build_embed_metadata(MetadataMode mode, const RenderSpec& spec, const RenderTiming& timing) {
+  return mode == MetadataMode::embed ? to_json(spec, &timing).dump() : std::string{};
+}
+
 void run_request(const RenderCli& cli) {
   const Safetensors request(parse::path_from_utf8(cli.request));
   const auto scalar = [&](const char* name) -> std::int32_t {
@@ -650,9 +665,13 @@ void run_request(const RenderCli& cli) {
   tela_inputs inputs{};
   inputs.request = cli.request.c_str();
   bool had_preview = false;
+  const auto start = std::chrono::steady_clock::now();
   const tela_outputs out =
       render_with_hud(engine, inputs, parse::utf8_from_path(cli.output.filename()), cli.preview_scale, detach,
                       had_preview, nullptr, nullptr, {}, nullptr, hud_enabled, &cli.preview_out);
+  const double render_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const engine::RenderMeta run_meta = engine::render_meta(engine.handle);
+  const RenderTiming timing = make_render_timing(render_s, out.encode_ms, out.sample_ms, out.decode_ms, run_meta);
   tela_output_spec spec{};
   tela_get_output_spec(engine.handle, &spec);
   const std::vector<std::int64_t> shape = {
@@ -664,9 +683,10 @@ void run_request(const RenderCli& cli) {
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent),
                           out.latent_floats * sizeof(float)};
   std::vector<std::pair<std::string, std::string>> meta;
-  if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", to_json(cli.spec).dump());
+  if (const std::string embed_json = build_embed_metadata(cli.metadata, cli.spec, timing); !embed_json.empty())
+    meta.emplace_back("tela", embed_json);
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
-  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
+  if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec, &timing);
 }
 
 void run_clips(const RenderCli& cli) {
@@ -874,24 +894,31 @@ void run_clips(const RenderCli& cli) {
 
       struct DeferredCliVideoSink final : public engine::FrameSink {
         std::function<output_name::ReservedPath(int, int, int)> reserve_fn;
-        std::function<std::string(int, int, int)> metadata_fn;
         engine::VideoWriterOptions base_opts;
         int device = 0;
         std::shared_ptr<output_name::ReservedPath> reserved;
         std::unique_ptr<engine::FrameSink> writer;
         bool image_mode = false;
         int img_w = 0, img_h = 0, img_frames = 0;
-        std::string img_meta;
+        std::vector<std::uint8_t> img_rgb;
+        std::string pending_meta;
+        bool decode_finished = false;
+        bool committed = false;
+
+        ~DeferredCliVideoSink() noexcept override {
+          if (!committed) writer.reset();
+        }
+
         void open(int w, int h, int expected_frames, double fps, const engine::VideoAudioSource& audio,
                   int fps_num, int fps_den) override {
           reserved = std::make_shared<output_name::ReservedPath>(reserve_fn(w, h, expected_frames));
-          const std::string meta_json = metadata_fn ? metadata_fn(w, h, expected_frames) : std::string{};
           if (expected_frames == 1 && is_image_output_ext(reserved->path())) {
-            image_mode = true, img_w = w, img_h = h, img_frames = 0, img_meta = meta_json;
+            image_mode = true, img_w = w, img_h = h, img_frames = 0;
+            img_rgb.clear();
             return;
           }
           engine::VideoWriterOptions wopts = base_opts;
-          wopts.metadata_comment = meta_json;
+          if (!pending_meta.empty()) wopts.metadata_comment = pending_meta;
           writer = nvenc::make_video_sink(reserved->path(), std::move(wopts), device);
           writer->open(w, h, expected_frames, fps, audio, fps_num, fps_den);
         }
@@ -908,19 +935,36 @@ void run_clips(const RenderCli& cli) {
           if (image_mode) {
             if (!rgb) throw std::runtime_error("DeferredCliVideoSink: null image frame");
             if (++img_frames > 1) throw std::runtime_error("DeferredCliVideoSink: image output received >1 frame");
-            tela_outputs view{};
-            view.frames = rgb, view.frame_count = 1, view.width = img_w, view.height = img_h;
-            engine::write_image(view, reserved->path(), img_meta);
+            const std::size_t bytes = os::checked_rgb_bytes(1, img_h, img_w);
+            img_rgb.assign(rgb, rgb + bytes);
             return;
           }
           writer->write_frame(rgb);
         }
+        void set_metadata_comment(std::string_view comment) override {
+          pending_meta.assign(comment);
+          if (writer) writer->set_metadata_comment(comment);
+        }
         void finish() override {
+          if (image_mode && img_frames != 1)
+            throw std::runtime_error("DeferredCliVideoSink: image output wrote 0 frames");
+          decode_finished = true;
+        }
+        void commit_with_metadata(std::string_view final_json) {
+          if (committed) return;
           if (image_mode) {
             if (img_frames != 1) throw std::runtime_error("DeferredCliVideoSink: image output wrote 0 frames");
+            tela_outputs view{};
+            view.frames = img_rgb.data(), view.frame_count = 1, view.width = img_w, view.height = img_h;
+            engine::write_image(view, reserved->path(), final_json);
+            committed = true;
             return;
           }
-          if (writer) writer->finish();
+          if (writer) {
+            writer->set_metadata_comment(final_json);
+            writer->finish();
+          }
+          committed = true;
         }
       };
 
@@ -932,12 +976,6 @@ void run_clips(const RenderCli& cli) {
         stream_sink->reserve_fn = [&](int w, int h, int f) {
           return output_name::reserve(out_spec, make_fields(i, meta, w, h, f));
         };
-        if (cli.metadata == MetadataMode::embed) {
-          const fs::path* guide_ptr = is_batch ? &cli.batch_guides[i] : nullptr;
-          stream_sink->metadata_fn = [&, guide_ptr](int w, int h, int f) {
-            return to_json(make_resolved_spec(cli.spec, meta, engine.handle, w, h, f, guide_ptr)).dump();
-          };
-        }
         stream_sink->base_opts.encode = cli.spec.video_encode;
         stream_sink->base_opts.cancel = cancel;
         if (stream_reader && stream_reader->probe().has_audio) {
@@ -952,41 +990,45 @@ void run_clips(const RenderCli& cli) {
       const tela_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview,
                                                &out_spec, &pre_fields, io, &streamed_output, hud_enabled,
                                                &cli.preview_out);
+      const double render_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      const engine::RenderMeta run_meta = engine::render_meta(engine.handle);
+      const RenderTiming timing = make_render_timing(render_s, out.encode_ms, out.sample_ms, out.decode_ms, run_meta);
       if (stream_reader) stream_reader->close();
-      if (stream_sink && streamed_output) stream_sink->finish();
 
       tela_output_spec out_meta{};
       tela_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
 
+      const RenderSpec resolved = make_resolved_spec(
+          cli.spec, run_meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
+          is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
+          is_batch ? &cli.batch_guides[i] : nullptr);
+      const std::string embed_json = build_embed_metadata(cli.metadata, resolved, timing);
+
       std::shared_ptr<output_name::ReservedPath> reserved;
       if (streamed_output && stream_sink && stream_sink->reserved) {
+        stream_sink->commit_with_metadata(embed_json);
         reserved = std::move(stream_sink->reserved);
       } else {
         stream_sink.reset();
         const output_name::Fields post_fields =
-            is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
+            is_latent_out ? pre_fields : make_fields(i, run_meta, out.width, out.height, out.frame_count);
         reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       }
       const fs::path dst = reserved->path();
-      const RenderSpec resolved = make_resolved_spec(
-          cli.spec, meta, engine.handle, is_latent_out ? cli.spec.width : out.width,
-          is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
-          is_batch ? &cli.batch_guides[i] : nullptr);
-      const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
       if (streamed_output) {
         reserved->commit();
-        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved, &timing);
       } else if (is_latent_out) {
         write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
-        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved, &timing);
         if (!cli.stop_preview.empty()) {
           if (!out.frames)
             throw std::runtime_error("--stop-preview decoded no frames from the early-stop x0");
           const output_name::Spec preview_spec{cli.stop_preview, {}, {}, false, output_name::overwrite_enabled()};
-          const output_name::Fields preview_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+          const output_name::Fields preview_fields = make_fields(i, run_meta, out.width, out.height, out.frame_count);
           auto preview_reserved = output_name::reserve(preview_spec, preview_fields);
           write_output_media(out, preview_reserved.path(), cli.spec.video_encode, fps, {}, {});
           preview_reserved.commit();
@@ -1000,15 +1042,17 @@ void run_clips(const RenderCli& cli) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
           const MetadataMode meta_mode = cli.metadata;
-          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved] {
-            write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
-            reserved->commit();
-            if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved);
-          });
+          pending_write = std::async(
+              std::launch::async,
+              [owned, reserved, encode, fps, embed_json, remux_src, meta_mode, resolved, timing] {
+                write_output_media(owned->view(), reserved->path(), encode, fps, embed_json, remux_src);
+                reserved->commit();
+                if (meta_mode == MetadataMode::sidecar) write_metadata_sidecar(reserved->path(), resolved, &timing);
+              });
         } else {
           write_output_media(out, dst, cli.spec.video_encode, fps, embed_json, remux_src);
           reserved->commit();
-          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved, &timing);
         }
       }
       if (!had_preview) {
@@ -1071,6 +1115,7 @@ void run_shots(const RenderCli& cli) {
   pre_fields.width = cli.spec.width;
   pre_fields.height = cli.spec.height;
   fs::path saved_path;
+  const auto shots_start = std::chrono::steady_clock::now();
 
   (void)execute_shots(
       cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
@@ -1135,17 +1180,22 @@ void run_shots(const RenderCli& cli) {
       },
       {},
       [&](std::span<const fs::path> shot_mp4s, const ShotRunStats& stats) {
+        const double render_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - shots_start).count();
+        const engine::RenderMeta run_meta = engine::render_meta(engine.handle);
+        const RenderTiming timing =
+            make_render_timing(render_s, stats.encode_ms, stats.sample_ms, stats.decode_ms, run_meta);
         output_name::Fields fields = pre_fields;
         fields.width = stats.width;
         fields.height = stats.height;
         fields.frames = stats.frames;
         auto reserved = output_name::reserve(out_spec, fields);
-        RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
+        RenderSpec resolved =
+            make_resolved_spec(cli.spec, run_meta, engine.handle, stats.width, stats.height, stats.frames);
         if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
-        const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
+        const std::string embed_json = build_embed_metadata(cli.metadata, resolved, timing);
         engine::concat_clips(shot_mp4s, reserved.path(), embed_json);
         reserved.commit();
-        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
+        if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved, &timing);
         saved_path = reserved.path();
       });
   log("saved", parse::utf8_from_path(saved_path));

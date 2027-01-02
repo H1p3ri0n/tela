@@ -3,6 +3,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/scope_guard.h"
 #include "gpu/memory_plan.h"
 #include "models/common/fit.h"
 
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <stdexcept>
@@ -805,6 +807,162 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
   clean_out.active = false;
 }
 
+namespace {
+
+constexpr std::size_t k_max_image_comment_bytes = 4u << 20;
+
+void append_u32_le(std::vector<std::uint8_t>& dst, std::uint32_t value) {
+  dst.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFFu));
+  dst.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFFu));
+}
+
+void write_u32_le(std::uint8_t* dst, std::uint32_t value) noexcept {
+  dst[0] = static_cast<std::uint8_t>(value & 0xFFu);
+  dst[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+  dst[2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+  dst[3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+}
+
+std::uint32_t read_u32_le(const std::uint8_t* src) noexcept {
+  return static_cast<std::uint32_t>(src[0]) | (static_cast<std::uint32_t>(src[1]) << 8) |
+         (static_cast<std::uint32_t>(src[2]) << 16) | (static_cast<std::uint32_t>(src[3]) << 24);
+}
+
+std::vector<std::uint8_t> embed_jpeg_comment(const std::vector<std::uint8_t>& raw, std::string_view comment) {
+  if (raw.size() < 2 || raw[0] != 0xFFu || raw[1] != 0xD8u) fail("invalid JPEG header");
+  if (comment.size() > 65533u) fail("JPEG metadata comment exceeds 65533 bytes");
+  std::vector<std::uint8_t> out;
+  out.reserve(raw.size() + comment.size() + 4u);
+  out.push_back(0xFFu);
+  out.push_back(0xD8u);
+  out.push_back(0xFFu);
+  out.push_back(0xFEu);
+  const std::uint16_t seg_len = static_cast<std::uint16_t>(comment.size() + 2u);
+  out.push_back(static_cast<std::uint8_t>((seg_len >> 8) & 0xFFu));
+  out.push_back(static_cast<std::uint8_t>(seg_len & 0xFFu));
+  out.insert(out.end(), comment.begin(), comment.end());
+  out.insert(out.end(), raw.begin() + 2, raw.end());
+  return out;
+}
+
+std::optional<std::string> read_jpeg_comment(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::uint8_t soi[2]{};
+  in.read(reinterpret_cast<char*>(soi), 2);
+  if (in.gcount() != 2 || soi[0] != 0xFFu || soi[1] != 0xD8u) return std::nullopt;
+  while (in) {
+    int byte = in.get();
+    while (byte != EOF && byte != 0xFF) byte = in.get();
+    if (byte == EOF) break;
+    while (byte == 0xFF) byte = in.get();
+    if (byte == EOF || byte == 0xD9 || byte == 0xDA) break;
+    if (byte == 0x00 || byte == 0x01 || (byte >= 0xD0 && byte <= 0xD7)) continue;
+    std::uint8_t len_bytes[2]{};
+    in.read(reinterpret_cast<char*>(len_bytes), 2);
+    if (in.gcount() != 2) break;
+    const std::size_t seg_len = (static_cast<std::size_t>(len_bytes[0]) << 8) | len_bytes[1];
+    if (seg_len < 2) break;
+    const std::size_t payload_len = seg_len - 2;
+    if (byte == 0xFE) {
+      if (payload_len == 0) return std::nullopt;
+      std::string text(payload_len, '\0');
+      in.read(text.data(), static_cast<std::streamsize>(payload_len));
+      if (static_cast<std::size_t>(in.gcount()) != payload_len) return std::nullopt;
+      return text;
+    }
+    in.seekg(static_cast<std::streamoff>(payload_len), std::ios::cur);
+  }
+  return std::nullopt;
+}
+
+std::vector<std::uint8_t> embed_webp_comment(const std::vector<std::uint8_t>& raw, int width, int height,
+                                             std::string_view comment) {
+  if (raw.size() < 12 || std::memcmp(raw.data(), "RIFF", 4) != 0 || std::memcmp(raw.data() + 8, "WEBP", 4) != 0)
+    fail("invalid WebP header");
+  if (width <= 0 || height <= 0 || width > (1 << 24) || height > (1 << 24))
+    fail("WebP dimensions out of VP8X range");
+  if (comment.size() > k_max_image_comment_bytes) fail("WebP metadata comment exceeds 4 MiB limit");
+
+  std::vector<std::uint8_t> out;
+  if (raw.size() >= 30 && std::memcmp(raw.data() + 12, "VP8X", 4) == 0) {
+    out = raw;
+    out[20] |= 0x04u;
+  } else {
+    out.reserve(raw.size() + 26u + comment.size() + 2u);
+    out.insert(out.end(), {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'X'});
+    append_u32_le(out, 10u);
+    append_u32_le(out, 0x04u);
+    const std::uint32_t w_minus_1 = static_cast<std::uint32_t>(width - 1);
+    const std::uint32_t h_minus_1 = static_cast<std::uint32_t>(height - 1);
+    out.push_back(static_cast<std::uint8_t>(w_minus_1 & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((w_minus_1 >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((w_minus_1 >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(h_minus_1 & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((h_minus_1 >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((h_minus_1 >> 16) & 0xFFu));
+    out.insert(out.end(), raw.begin() + 12, raw.end());
+  }
+  if ((out.size() & 1u) != 0) out.push_back(0);
+  out.insert(out.end(), {'X', 'M', 'P', ' '});
+  append_u32_le(out, static_cast<std::uint32_t>(comment.size()));
+  out.insert(out.end(), comment.begin(), comment.end());
+  if ((comment.size() & 1u) != 0) out.push_back(0);
+  write_u32_le(out.data() + 4, static_cast<std::uint32_t>(out.size() - 8u));
+  return out;
+}
+
+std::optional<std::string> read_webp_comment(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::uint8_t hdr[12]{};
+  in.read(reinterpret_cast<char*>(hdr), 12);
+  if (in.gcount() != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WEBP", 4) != 0)
+    return std::nullopt;
+  while (in) {
+    std::uint8_t chunk[8]{};
+    in.read(reinterpret_cast<char*>(chunk), 8);
+    if (in.gcount() != 8) break;
+    const std::uint32_t chunk_size = read_u32_le(chunk + 4);
+    if (std::memcmp(chunk, "XMP ", 4) == 0) {
+      if (chunk_size == 0 || chunk_size > k_max_image_comment_bytes) return std::nullopt;
+      std::string text(chunk_size, '\0');
+      in.read(text.data(), static_cast<std::streamsize>(chunk_size));
+      if (static_cast<std::size_t>(in.gcount()) != chunk_size) return std::nullopt;
+      return text;
+    }
+    const std::uint64_t skip = static_cast<std::uint64_t>(chunk_size) + (chunk_size & 1u);
+    in.seekg(static_cast<std::streamoff>(skip), std::ios::cur);
+  }
+  return std::nullopt;
+}
+
+void write_bytes_atomic(const fs::path& dst, std::span<const std::uint8_t> bytes) {
+  const fs::path parent = dst.parent_path();
+  const fs::path tmp = parent.empty() ? parse::path_from_utf8(media_detail::unique_tmp_tag() + ".img")
+                                      : (parent / parse::path_from_utf8(media_detail::unique_tmp_tag() + ".img"));
+  std::FILE* fp = os::open_file_write(tmp);
+  if (!fp) fail("cannot write " + parse::utf8_from_path(dst));
+  bool remove_tmp = true;
+  const ScopeGuard clean([&] {
+    if (fp) std::fclose(fp);
+    if (!remove_tmp) return;
+    std::error_code ec;
+    fs::remove(tmp, ec);
+  });
+  const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+  if (ok) os::sync_file(fp, tmp);
+  const bool closed = std::fclose(fp) == 0;
+  fp = nullptr;
+  if (!ok || !closed) fail("cannot write " + parse::utf8_from_path(dst));
+  os::atomic_replace(tmp, dst);
+  remove_tmp = false;
+}
+
+}  // namespace
+
 void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json, int compression) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
@@ -815,26 +973,53 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
   }
   if (classify_media_extension(ext) != MediaKind::image)
     fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, .webp, or .bmp)");
-  const std::string u8 = parse::utf8_from_path(image);
-  Args args = {require_media_tool("ffmpeg", "encoding " + u8), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt",
-               "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-i", "-", "-frames:v",
-               "1"};
-  if (ext == ".jpg" || ext == ".jpeg") {
+  const bool is_jpeg = (ext == ".jpg" || ext == ".jpeg");
+  const bool is_webp = (ext == ".webp");
+  const bool inject_container_comment = !metadata_json.empty() && (is_jpeg || is_webp);
+  const fs::path parent = image.parent_path();
+  if (!parent.empty()) fs::create_directories(parent);
+
+  const fs::path encode_target =
+      inject_container_comment
+          ? (parent.empty() ? parse::path_from_utf8(media_detail::unique_tmp_tag() + ext)
+                            : (parent / parse::path_from_utf8(media_detail::unique_tmp_tag() + ext)))
+          : image;
+  const ScopeGuard clean_enc([&] {
+    if (!inject_container_comment) return;
+    std::error_code ec;
+    fs::remove(encode_target, ec);
+  });
+
+  const std::string u8 = parse::utf8_from_path(encode_target);
+  Args args = {require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(image)), "-y", "-v", "error", "-f",
+               "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height),
+               "-i", "-", "-frames:v", "1"};
+  if (is_jpeg) {
     const int qv = compression >= 0
                        ? std::clamp(2 + static_cast<int>(std::lround(double(100 - std::clamp(compression, 0, 100)) *
                                                                      29.0 / 100.0)),
                                     2, 31)
                        : 2;
-    args.insert(args.end(), {"-q:v", std::to_string(qv)});
-  } else if (ext == ".webp") {
+    args.insert(args.end(), {"-q:v", std::to_string(qv), "-flags", "+bitexact"});
+  } else if (is_webp) {
     const int webp_q = compression >= 0 ? std::clamp(compression, 0, 100) : 95;
     args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
   }
-  if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
+  if (!metadata_json.empty() && !inject_container_comment)
+    args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
   args.push_back(u8);
 
   const int rc = os::run_subprocess_stdin(args, out.frames, os::checked_rgb_bytes(1, out.height, out.width));
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
+
+  if (inject_container_comment) {
+    std::ifstream in(encode_target, std::ios::binary);
+    if (!in) fail("cannot read encoded image " + parse::utf8_from_path(encode_target));
+    const std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(in)), {});
+    const std::vector<std::uint8_t> patched =
+        is_jpeg ? embed_jpeg_comment(raw, metadata_json) : embed_webp_comment(raw, out.width, out.height, metadata_json);
+    write_bytes_atomic(image, patched);
+  }
 }
 
 void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, std::string_view metadata_comment) {
@@ -884,6 +1069,9 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, std::st
 std::optional<std::string> read_media_comment(const fs::path& file) {
   const std::string u8 = parse::utf8_from_path(file);
   if (!fs::exists(file)) fail("no such file " + u8);
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(file.extension()));
+  if (ext == ".jpg" || ext == ".jpeg") return read_jpeg_comment(file);
+  if (ext == ".webp") return read_webp_comment(file);
   const std::vector<std::uint8_t> raw =
       capture({require_media_tool("ffprobe", "reading metadata from " + u8), "-v", "error", "-show_entries",
                "format_tags=comment", "-of", "default=nw=1:nk=1", u8});

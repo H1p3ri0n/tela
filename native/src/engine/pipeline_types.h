@@ -110,6 +110,7 @@ struct RenderMeta {
   std::string family;
   std::string model = "tela";
   std::string quant = "int8";
+  std::string gpu;
 };
 
 struct RenderResult {

@@ -62,6 +62,14 @@ struct RenderSpec {
   bool has_bare_audio_flag = false;
 };
 
+struct RenderTiming {
+  double render_s = -1.0;
+  double encode_ms = -1.0;
+  double sample_ms = -1.0;
+  double decode_ms = -1.0;
+  std::string gpu;
+};
+
 struct RenderResult {
   std::string out;
   double wall_ms = 0.0;
@@ -231,7 +239,8 @@ void write_output_media(const tela_outputs& outputs, const std::filesystem::path
                         int image_compression = -1);
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
-void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
+void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec,
+                            const RenderTiming* timing = nullptr);
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
 std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
@@ -288,7 +297,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecMode policy,
                      const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                      bool require_prompt = true);
-nlohmann::json to_json(const RenderSpec& spec);
+nlohmann::json to_json(const RenderSpec& spec, const RenderTiming* timing = nullptr);
 RenderSpec load_spec_file(const std::filesystem::path& path);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);

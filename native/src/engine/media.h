@@ -184,6 +184,7 @@ struct FrameSink {
   virtual void write_frame(const std::uint8_t* rgb) = 0;
   virtual bool supports_gpu_frame() const noexcept { return false; }
   virtual void write_frame_gpu(const GpuFrameView& frame);
+  virtual void set_metadata_comment(std::string_view) {}
   virtual void finish() = 0;
 };
 
@@ -296,6 +297,7 @@ class AudioAttachSink final : public FrameSink {
   void write_frame(const std::uint8_t* rgb) override { inner_.write_frame(rgb); }
   bool supports_gpu_frame() const noexcept override { return inner_.supports_gpu_frame(); }
   void write_frame_gpu(const GpuFrameView& frame) override { inner_.write_frame_gpu(frame); }
+  void set_metadata_comment(std::string_view comment) override { inner_.set_metadata_comment(comment); }
   void finish() override { inner_.finish(); }
 
  private:
@@ -362,6 +364,7 @@ class VideoWriter final : public FrameSink {
   void write_frame(const std::uint8_t* rgb) override;
   void write_h264_packet(const EncodedPacket& packet);
   void set_last_frame_rgb(std::span<const std::uint8_t> rgb);
+  void set_metadata_comment(std::string_view comment) override;
   void finish() override;
   void abort() noexcept;
 
@@ -381,6 +384,7 @@ class VideoWriter final : public FrameSink {
   std::filesystem::path tmp_audio_;
   std::string ffmpeg_bin_;
   std::string resolved_codec_;
+  std::optional<std::string> pending_metadata_comment_;
   int width_ = 0;
   int height_ = 0;
   int expected_frames_ = 0;

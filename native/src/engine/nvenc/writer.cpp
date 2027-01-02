@@ -311,6 +311,12 @@ class NvencVideoWriter final : public engine::FrameSink {
     }
   }
 
+  void set_metadata_comment(std::string_view comment) override {
+    if (finished_) return;
+    opts_.metadata_comment.assign(comment);
+    if (mux_) mux_->set_metadata_comment(comment);
+  }
+
   void finish() override {
     if (finished_) return;
     if (!open_) throw std::runtime_error("NvencVideoWriter::finish: writer was never opened");

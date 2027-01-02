@@ -5,6 +5,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/scope_guard.h"
 
 #include <algorithm>
 #include <array>
@@ -503,6 +504,7 @@ VideoWriter::VideoWriter(VideoWriter&& other) noexcept
       tmp_audio_(std::move(other.tmp_audio_)),
       ffmpeg_bin_(std::move(other.ffmpeg_bin_)),
       resolved_codec_(std::move(other.resolved_codec_)),
+      pending_metadata_comment_(std::move(other.pending_metadata_comment_)),
       width_(std::exchange(other.width_, 0)),
       height_(std::exchange(other.height_, 0)),
       expected_frames_(std::exchange(other.expected_frames_, 0)),
@@ -528,6 +530,7 @@ VideoWriter& VideoWriter::operator=(VideoWriter&& other) noexcept {
     tmp_audio_ = std::move(other.tmp_audio_);
     ffmpeg_bin_ = std::move(other.ffmpeg_bin_);
     resolved_codec_ = std::move(other.resolved_codec_);
+    pending_metadata_comment_ = std::move(other.pending_metadata_comment_);
     width_ = std::exchange(other.width_, 0);
     height_ = std::exchange(other.height_, 0);
     expected_frames_ = std::exchange(other.expected_frames_, 0);
@@ -562,7 +565,22 @@ void VideoWriter::cleanup_temps() noexcept {
 void VideoWriter::abort() noexcept {
   proc_.terminate();
   open_ = false;
+  pending_metadata_comment_.reset();
   if (!finished_) cleanup_temps();
+}
+
+void VideoWriter::set_metadata_comment(std::string_view comment) {
+  if (finished_) return;
+  if (!open_) {
+    opts_.metadata_comment.assign(comment);
+    pending_metadata_comment_.reset();
+    return;
+  }
+  if (comment == opts_.metadata_comment) {
+    pending_metadata_comment_.reset();
+    return;
+  }
+  pending_metadata_comment_.emplace(comment);
 }
 
 void VideoWriter::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
@@ -604,6 +622,7 @@ void VideoWriter::open_impl(int width, int height, int expected_frames, double f
   has_audio_ = false;
   has_last_frame_ = false;
   h264_mux_mode_ = h264_mux_mode;
+  pending_metadata_comment_.reset();
   if (!opts_.save_last_frame_png.empty()) last_frame_rgb_.resize(frame_bytes_);
 
   ffmpeg_bin_ = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
@@ -742,37 +761,51 @@ void VideoWriter::finish() {
     cleanup_temps();
     fail("ffmpeg failed (status " + std::to_string(rc) + ")" + (tail.empty() ? "" : (": " + tail)));
   }
-  if (has_audio_ && (expected_frames_ <= 0 || frames_written_ < expected_frames_)) {
-    const double actual_dur_s = rational_duration_s(frames_written_, fps_, fps_num_, fps_den_);
+  const bool need_trim = has_audio_ && (expected_frames_ <= 0 || frames_written_ < expected_frames_);
+  const bool need_metadata_remux = pending_metadata_comment_.has_value();
+  if (need_trim || need_metadata_remux) {
     const std::string ext_low = parse::ascii_lower(parse::utf8_from_path(output_path_.extension()));
-    const fs::path tmp_trim = make_temp_media_path(output_path_);
-    Args trim_args = {ffmpeg_bin_, "-v", "error", "-y", "-i", parse::utf8_from_path(tmp_out_), "-map", "0", "-c",
-                      "copy", "-t", std::format("{:.6f}", actual_dur_s)};
-    if (wants_faststart(ext_low)) trim_args.insert(trim_args.end(), {"-movflags", "+faststart"});
-    trim_args.push_back(parse::utf8_from_path(tmp_trim));
-    int trim_rc = -1;
-    std::string trim_tail;
-    try {
-      os::Process trim_proc(trim_args, false, false, false, true);
-      trim_rc = trim_proc.finish(0, opts_.cancel);
-      trim_tail = std::string(parse::trim(trim_proc.stderr_tail()));
-    } catch (const std::exception& e) {
+    const fs::path tmp_finalize = make_temp_media_path(output_path_);
+    bool remove_finalize = true;
+    const ScopeGuard clean_finalize([&] {
+      if (!remove_finalize) return;
       std::error_code ec;
-      fs::remove(tmp_trim, ec);
+      fs::remove(tmp_finalize, ec);
+    });
+    Args remux_args = {ffmpeg_bin_, "-v", "error", "-y", "-i", parse::utf8_from_path(tmp_out_), "-map", "0", "-c",
+                       "copy"};
+    if (need_trim) {
+      const double actual_dur_s = rational_duration_s(frames_written_, fps_, fps_num_, fps_den_);
+      remux_args.insert(remux_args.end(), {"-t", std::format("{:.6f}", actual_dur_s)});
+    }
+    if (pending_metadata_comment_.has_value()) {
+      remux_args.insert(remux_args.end(), {"-metadata", "comment=" + *pending_metadata_comment_});
+    } else if (!opts_.metadata_comment.empty()) {
+      remux_args.insert(remux_args.end(), {"-metadata", "comment=" + opts_.metadata_comment});
+    }
+    if (wants_faststart(ext_low)) remux_args.insert(remux_args.end(), {"-movflags", "+faststart"});
+    remux_args.push_back(parse::utf8_from_path(tmp_finalize));
+    int remux_rc = -1;
+    std::string remux_tail;
+    try {
+      os::Process remux_proc(remux_args, false, false, false, true);
+      remux_rc = remux_proc.finish(0, opts_.cancel);
+      remux_tail = std::string(parse::trim(remux_proc.stderr_tail()));
+    } catch (const std::exception& e) {
       cleanup_temps();
       fail(parse::utf8_from_path(output_path_) + ": " + e.what());
     }
-    if (trim_rc != 0) {
-      std::error_code ec;
-      fs::remove(tmp_trim, ec);
+    if (remux_rc != 0) {
       cleanup_temps();
-      fail("ffmpeg trim failed (status " + std::to_string(trim_rc) + ")" +
-           (trim_tail.empty() ? "" : (": " + trim_tail)));
+      fail(std::string(need_trim ? "ffmpeg trim failed (status " : "ffmpeg metadata remux failed (status ") +
+           std::to_string(remux_rc) + ")" + (remux_tail.empty() ? "" : (": " + remux_tail)));
     }
     std::error_code ec;
     fs::remove(tmp_out_, ec);
-    tmp_out_ = tmp_trim;
+    tmp_out_ = tmp_finalize;
+    remove_finalize = false;
   }
+  pending_metadata_comment_.reset();
   try {
     os::atomic_replace(tmp_out_, output_path_);
     tmp_out_.clear();

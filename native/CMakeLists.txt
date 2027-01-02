@@ -1061,6 +1061,7 @@ if(TELA_TESTS)
 
   tela_add_host_test(common_window tests/cpu/models/common_window.cpp tela_options_host)
   tela_add_host_test(engine_media tests/cpu/engine/engine_media.cpp tela_options_host)
+  tela_add_host_test(render_spec_timing_metadata tests/cpu/spec/render_spec_timing_metadata.cpp tela_spec_host tela_families_stub_host)
   tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)

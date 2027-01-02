@@ -690,11 +690,11 @@ fs::path metadata_sidecar_path(const fs::path& output_path) {
   return p;
 }
 
-void write_metadata_sidecar(const fs::path& output_path, const RenderSpec& spec) {
+void write_metadata_sidecar(const fs::path& output_path, const RenderSpec& spec, const RenderTiming* timing) {
   const fs::path dst = metadata_sidecar_path(output_path);
   fs::path tmp = dst;
   tmp.concat(".tmp." + std::to_string(os::process_id()) + "." + std::to_string(random_seed()));
-  const std::string body = to_json(spec).dump(2) + "\n";
+  const std::string body = to_json(spec, timing).dump(2) + "\n";
   std::FILE* fp = os::open_file_write(tmp);
   if (!fp) throw std::runtime_error("cannot write metadata sidecar: " + parse::utf8_from_path(dst));
   try {
@@ -1182,7 +1182,10 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecMode policy,
   for (const auto& [raw_key, val] : j.items()) {
     if (val.is_null()) continue;
     const std::string norm = normalize_key(raw_key);
-    if (norm == "tela-version") continue;
+    if (norm == "tela-version" || norm == "render-s" || norm == "encode-ms" || norm == "sample-ms" ||
+        norm == "decode-ms" || norm == "gpu") {
+      continue;
+    }
     if (norm == "prompt") {
       if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
       has_prompt = true;
@@ -1233,7 +1236,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecMode policy,
   }
 }
 
-nlohmann::json to_json(const RenderSpec& spec) {
+nlohmann::json to_json(const RenderSpec& spec, const RenderTiming* timing) {
   nlohmann::json j = nlohmann::json::object();
   j["tela_version"] = TELA_VERSION;
   j["prompt"] = spec.prompt;
@@ -1269,6 +1272,19 @@ nlohmann::json to_json(const RenderSpec& spec) {
   if (!spec.video_encode.codec.empty() && spec.video_encode.codec != engine::k_default_video_codec)
     j["video_codec"] = spec.video_encode.codec;
   if (!spec.video_encode.preset.empty()) j["video_preset"] = spec.video_encode.preset;
+  if (timing) {
+    auto emit_rounded = [&](const char* key, double value, double scale) {
+      if (!std::isfinite(value) || value < 0.0) return;
+      const double rounded = std::round(value * scale) / scale;
+      if (!std::isfinite(rounded)) return;
+      j[key] = (rounded == 0.0) ? 0.0 : rounded;
+    };
+    emit_rounded("render_s", timing->render_s, 1000.0);
+    emit_rounded("encode_ms", timing->encode_ms, 10.0);
+    emit_rounded("sample_ms", timing->sample_ms, 10.0);
+    emit_rounded("decode_ms", timing->decode_ms, 10.0);
+    if (!timing->gpu.empty()) j["gpu"] = timing->gpu;
+  }
   return j;
 }
 

@@ -9,6 +9,7 @@
 #include "engine/nvenc.h"
 
 #include <cuda_runtime.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -435,6 +436,57 @@ void test_abort_preserves_target_and_device_guard(const fs::path& dir) {
   check::require(tmp_leftovers == 0, "abort left " + std::to_string(tmp_leftovers) + " .tela.tmp.* files behind");
 }
 
+void test_nvenc_late_metadata_comment_roundtrip(const fs::path& dir) {
+  constexpr int k_w = 192;
+  constexpr int k_h = 128;
+  constexpr int k_frames = 4;
+  const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
+  const std::vector<std::uint8_t> clip = make_test_clip(k_frames, k_w, k_h);
+
+  const nlohmann::json want = {
+      {"tela_version", "test"},
+      {"prompt", "nvenc late metadata proof"},
+      {"seed", 1489},
+      {"render_s", 5.432},
+      {"encode_ms", 111.1},
+      {"sample_ms", 4999.9},
+      {"decode_ms", 321.0},
+      {"gpu", "NVIDIA GeForce RTX 4090"},
+  };
+  const std::string updated_json = want.dump();
+
+  const fs::path mp4 = dir / "nvenc_late_meta.mp4";
+  {
+    engine::VideoWriterOptions opts{};
+    opts.encode = {16, "yuv420p", "h264_nvenc", "p4"};
+    opts.metadata_comment.clear();
+    auto sink = nvenc::make_video_sink(mp4, opts, 0);
+    sink->open(k_w, k_h, k_frames, 24.0);
+    check::require(sink->supports_gpu_frame(), "native NVENC sink must report supports_gpu_frame()=true");
+
+    Arena dev_buf;
+    dev_buf.resize(frame_bytes);
+    gpu::Stream stream = gpu::Stream::create(true);
+    for (int f = 0; f < k_frames; ++f) {
+      CUDA_CHECK(cudaMemcpyAsync(dev_buf.at(0), clip.data() + static_cast<std::size_t>(f) * frame_bytes, frame_bytes,
+                                 cudaMemcpyHostToDevice, stream));
+      sink->write_frame_gpu({reinterpret_cast<std::uintptr_t>(dev_buf.at(0)), k_w, k_h, k_w * 3, 0, stream.get()});
+    }
+    sink->set_metadata_comment(updated_json);
+    sink->finish();
+  }
+
+  const std::optional<std::string> got_raw = engine::read_media_comment(mp4);
+  check::require(got_raw.has_value(), "NVENC late set_metadata_comment must be embedded in output MP4");
+  const nlohmann::json got = nlohmann::json::parse(*got_raw);
+  check::require(std::fabs(got.at("render_s").get<double>() - 5.432) < 1e-9,
+                 "NVENC MP4 render_s mismatch: " + *got_raw);
+  check::require(got.at("gpu").get<std::string>() == "NVIDIA GeForce RTX 4090",
+                 "NVENC MP4 gpu mismatch: " + *got_raw);
+  check::require(engine::probe_clip(mp4).nb_frames == k_frames,
+                 "NVENC late metadata remux must preserve exact frame count");
+}
+
 }  // namespace
 
 int main() {
@@ -453,5 +505,6 @@ int main() {
     test_audio_mux_and_trim(scratch.dir);
     test_save_last_frame_png_and_dangling_caller_buf(scratch.dir);
     test_abort_preserves_target_and_device_guard(scratch.dir);
+    test_nvenc_late_metadata_comment_roundtrip(scratch.dir);
   });
 }

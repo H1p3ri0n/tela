@@ -296,7 +296,9 @@ std::span<const Family> families() { return detail::builtin_families(); }
 
 RenderMeta render_meta(const tela_engine* e) {
   if (!e) return {};
-  return e->last_meta;
+  RenderMeta meta = e->last_meta;
+  if (meta.gpu.empty()) meta.gpu = e->gpu_name;
+  return meta;
 }
 
 ResidencyStatus residency_status(const tela_engine* e) noexcept {
