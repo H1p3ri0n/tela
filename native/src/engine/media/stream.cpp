@@ -45,29 +45,6 @@ bool contains_sv(const std::array<std::string_view, N>& table, std::string_view 
   return std::find(table.begin(), table.end(), value) != table.end();
 }
 
-std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
-  if (resolved_codec == "h264_nvenc") {
-    if (preset.empty()) return "p4";
-    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
-    if (preset == "ultrafast" || preset == "superfast") return "p1";
-    if (preset == "veryfast") return "p2";
-    if (preset == "faster" || preset == "fast") return "p3";
-    if (preset == "medium") return "p4";
-    if (preset == "slow") return "p5";
-    if (preset == "slower") return "p6";
-    return "p7";
-  }
-  if (preset.empty()) return {};
-  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
-  if (preset == "p1") return "ultrafast";
-  if (preset == "p2") return "veryfast";
-  if (preset == "p3") return "fast";
-  if (preset == "p4") return "medium";
-  if (preset == "p5") return "slow";
-  if (preset == "p6") return "slower";
-  return "veryslow";
-}
-
 bool ffmpeg_has_encoder(const std::string& ffmpeg_bin, std::string_view encoder) {
   static std::mutex mu;
   static std::unordered_map<std::string, bool> cache;
@@ -106,7 +83,7 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
   const std::string color_vf =
       "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
       ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
-  const std::string preset = map_preset_for_codec(encode.preset, resolved_codec);
+  const std::string preset = media_detail::map_preset_for_codec(encode.preset, resolved_codec);
   args.insert(args.end(), {"-vf", color_vf});
   if (resolved_codec == "h264_nvenc") {
     args.insert(args.end(), {"-c:v", "h264_nvenc", "-preset", preset});
@@ -153,7 +130,7 @@ bool probe_nvenc_1frame(const std::string& ffmpeg_bin, const VideoEncodeOptions&
   static std::unordered_map<NvencProbeKey, bool, NvencProbeKeyHash> cache;
   static std::deque<NvencProbeKey> order;
 
-  const std::string preset = map_preset_for_codec(encode.preset, "h264_nvenc");
+  const std::string preset = media_detail::map_preset_for_codec(encode.preset, "h264_nvenc");
   const NvencProbeKey key{ffmpeg_bin, encode.pix_fmt, encode.crf == 0, preset, width, height};
   {
     std::lock_guard<std::mutex> lk(mu);
@@ -240,6 +217,66 @@ std::string unique_tmp_tag() {
   return ".tela.tmp." + std::to_string(os::process_id()) + "." + std::to_string(id);
 }
 
+bool ffmpeg_has_h264_nvenc() {
+  const std::optional<std::string> bin = find_media_tool("ffmpeg");
+  return bin.has_value() && ffmpeg_has_encoder(*bin, "h264_nvenc");
+}
+
+std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
+  if (resolved_codec == "h264_nvenc") {
+    if (preset.empty()) return "p4";
+    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
+    if (preset == "ultrafast" || preset == "superfast") return "p1";
+    if (preset == "veryfast") return "p2";
+    if (preset == "faster" || preset == "fast") return "p3";
+    if (preset == "medium") return "p4";
+    if (preset == "slow") return "p5";
+    if (preset == "slower") return "p6";
+    return "p7";
+  }
+  if (preset.empty()) return {};
+  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
+  if (preset == "p1") return "ultrafast";
+  if (preset == "p2") return "veryfast";
+  if (preset == "p3") return "fast";
+  if (preset == "p4") return "medium";
+  if (preset == "p5") return "slow";
+  if (preset == "p6") return "slower";
+  return "veryslow";
+}
+
+}
+
+VideoEncodeDecision plan_video_encode(const VideoEncodePlanInput& in) noexcept {
+  if (in.requested_codec == "libx264") return {VideoEncodePath::ffmpeg_libx264, nullptr};
+
+  const bool is_webm = (in.container_ext == ".webm" || in.container_ext == ".WEBM");
+  const bool is_yuv420 = (in.pix_fmt == "yuv420p");
+  const int max_w = in.nvenc_max_width > 0 ? in.nvenc_max_width : 4096;
+  const int max_h = in.nvenc_max_height > 0 ? in.nvenc_max_height : 4096;
+  const bool dims_ok = (in.width <= max_w && in.height <= max_h);
+
+  if (in.requested_codec == "h264_nvenc") {
+    if (is_webm) return {VideoEncodePath::reject, "webm_container"};
+    if (!dims_ok) return {VideoEncodePath::reject, "dim_gt_max"};
+    if (is_yuv420 && in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr};
+    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+    return {VideoEncodePath::reject, is_yuv420 ? "no_nvenc" : "pix_fmt_yuv444p"};
+  }
+
+  if (is_webm) return {VideoEncodePath::ffmpeg_libx264, "webm_container"};
+  if (!dims_ok) return {VideoEncodePath::ffmpeg_libx264, "dim_gt_max"};
+  if (!is_yuv420) {
+    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+    return {VideoEncodePath::ffmpeg_libx264, "pix_fmt_yuv444p"};
+  }
+  if (in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr};
+  if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+  return {VideoEncodePath::ffmpeg_libx264, "no_nvenc"};
+}
+
+void FrameSink::write_frame_gpu(const GpuFrameView&) {
+  throw std::logic_error("FrameSink: GPU frame input is not supported");
 }
 
 namespace {
@@ -478,6 +515,7 @@ VideoWriter::VideoWriter(VideoWriter&& other) noexcept
       last_frame_rgb_(std::move(other.last_frame_rgb_)),
       has_audio_(std::exchange(other.has_audio_, false)),
       has_last_frame_(std::exchange(other.has_last_frame_, false)),
+      h264_mux_mode_(std::exchange(other.h264_mux_mode_, false)),
       open_(std::exchange(other.open_, false)),
       finished_(std::exchange(other.finished_, false)) {}
 
@@ -502,6 +540,7 @@ VideoWriter& VideoWriter::operator=(VideoWriter&& other) noexcept {
     last_frame_rgb_ = std::move(other.last_frame_rgb_);
     has_audio_ = std::exchange(other.has_audio_, false);
     has_last_frame_ = std::exchange(other.has_last_frame_, false);
+    h264_mux_mode_ = std::exchange(other.h264_mux_mode_, false);
     open_ = std::exchange(other.open_, false);
     finished_ = std::exchange(other.finished_, false);
   }
@@ -528,6 +567,16 @@ void VideoWriter::abort() noexcept {
 
 void VideoWriter::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
                        int fps_num, int fps_den) {
+  open_impl(width, height, expected_frames, fps, audio, fps_num, fps_den, false);
+}
+
+void VideoWriter::open_h264_mux(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
+                                int fps_num, int fps_den) {
+  open_impl(width, height, expected_frames, fps, audio, fps_num, fps_den, true);
+}
+
+void VideoWriter::open_impl(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
+                            int fps_num, int fps_den, bool h264_mux_mode) {
   if (open_ || finished_) fail("VideoWriter::open: writer already opened");
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (width <= 0 || height <= 0 || width % 2 || height % 2)
@@ -554,10 +603,12 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
   frames_written_ = 0;
   has_audio_ = false;
   has_last_frame_ = false;
+  h264_mux_mode_ = h264_mux_mode;
   if (!opts_.save_last_frame_png.empty()) last_frame_rgb_.resize(frame_bytes_);
 
   ffmpeg_bin_ = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
-  resolved_codec_ = resolve_video_codec(ffmpeg_bin_, opts_.encode, width, height, opts_.cancel);
+  resolved_codec_ = h264_mux_mode ? std::string("h264_nvenc")
+                                  : resolve_video_codec(ffmpeg_bin_, opts_.encode, width, height, opts_.cancel);
 
   const std::string ext_low = parse::ascii_lower(parse::utf8_from_path(output_path_.extension()));
   tmp_out_ = make_temp_media_path(output_path_);
@@ -566,8 +617,13 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       (audio.kind != AudioSourceKind::none) ? audio : opts_.default_audio;
 
   const std::string fps_str = media_detail::format_fps_arg(fps, fps_num, fps_den);
-  Args args = {ffmpeg_bin_, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
-               std::to_string(width) + "x" + std::to_string(height), "-r", fps_str, "-i", "-"};
+  Args args;
+  if (h264_mux_mode) {
+    args = {ffmpeg_bin_, "-v", "error", "-y", "-fflags", "+genpts", "-r", fps_str, "-f", "h264", "-i", "pipe:0"};
+  } else {
+    args = {ffmpeg_bin_, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+            std::to_string(width) + "x" + std::to_string(height), "-r", fps_str, "-i", "-"};
+  }
 
   const bool has_expected_dur = expected_frames > 0;
   const double expected_dur_s = has_expected_dur ? rational_duration_s(expected_frames, fps, fps_num, fps_den) : 0.0;
@@ -602,7 +658,13 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       }
     }
 
-    append_video_codec_args(args, opts_.encode, resolved_codec_, wants_faststart(ext_low));
+    if (h264_mux_mode) {
+      args.insert(args.end(), {"-c:v", "copy", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries",
+                               "bt709", "-color_trc", "bt709"});
+      if (wants_faststart(ext_low)) args.insert(args.end(), {"-movflags", "+faststart"});
+    } else {
+      append_video_codec_args(args, opts_.encode, resolved_codec_, wants_faststart(ext_low));
+    }
     if (!opts_.metadata_comment.empty())
       args.insert(args.end(), {"-metadata", "comment=" + opts_.metadata_comment});
     args.push_back(parse::utf8_from_path(tmp_out_));
@@ -617,6 +679,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
 
 void VideoWriter::write_frame(const std::uint8_t* rgb) {
   if (!open_) fail("VideoWriter::write_frame: writer is not open");
+  if (h264_mux_mode_) fail("VideoWriter::write_frame: writer is open in H.264 mux mode");
   if (!rgb) fail("VideoWriter::write_frame: null RGB frame");
   try {
     proc_.write_all(rgb, frame_bytes_, opts_.cancel);
@@ -632,6 +695,29 @@ void VideoWriter::write_frame(const std::uint8_t* rgb) {
     has_last_frame_ = true;
   }
   ++frames_written_;
+}
+
+void VideoWriter::write_h264_packet(const EncodedPacket& packet) {
+  if (!open_) fail("VideoWriter::write_h264_packet: writer is not open");
+  if (!h264_mux_mode_) fail("VideoWriter::write_h264_packet: writer is not open in H.264 mux mode");
+  if (packet.data.empty()) return;
+  try {
+    proc_.write_all(packet.data.data(), packet.data.size(), opts_.cancel);
+  } catch (const std::exception& e) {
+    proc_.terminate();
+    open_ = false;
+    const std::string tail = std::string(parse::trim(proc_.stderr_tail()));
+    cleanup_temps();
+    fail(parse::utf8_from_path(output_path_) + ": " + e.what() + (tail.empty() ? "" : (": " + tail)));
+  }
+  ++frames_written_;
+}
+
+void VideoWriter::set_last_frame_rgb(std::span<const std::uint8_t> rgb) {
+  if (opts_.save_last_frame_png.empty()) return;
+  if (rgb.size() != frame_bytes_) fail("VideoWriter::set_last_frame_rgb: RGB frame size mismatch");
+  last_frame_rgb_.assign(rgb.begin(), rgb.end());
+  has_last_frame_ = true;
 }
 
 void VideoWriter::finish() {
