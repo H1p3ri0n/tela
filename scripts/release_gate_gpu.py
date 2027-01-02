@@ -12,8 +12,10 @@ floor, Hann-Welch 40 Hz audio comb PSD), heterogeneous hardware descriptors,
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
+import glob
 import hashlib
 import http.client
 import json
@@ -30,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -49,6 +52,9 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
     "max_vram_ratio": 1.05,
     "max_rss_ratio": 1.05,
     "max_comb_40hz_delta_db": 1.5,
+    "max_audio_rms_delta_db": 1.0,
+    "min_moe_hit_pct_delta": -2.0,
+    "max_moe_t2_gb_ratio": 1.05,
     "max_laplacian_ratio": 1.35,
     "min_psnr_same_quant_db": 34.0,
     "min_psnr_quant_parity_db": 26.0,
@@ -67,6 +73,10 @@ CASE_ALLOWED_WARN_PREFIXES: dict[str, tuple[str, ...]] = {
     "h3_ref2va_ram_budget_24gb": ("text_evictions=", "heap_parks="),
     "relayvsr_x2_tight_vram": ("cuda_graph=OFF(streamed_blocks)", "heap_parks="),
     "h3_controlnet_8gb_65f": ("cuda_graph=OFF(streamed_blocks)", "heap_parks=", "text_evictions="),
+    "magi2_cara_i2v_540p_w4a8_dmd2": ("cuda_graph=OFF(streamed_blocks)", "cuda_graph=OFF(dynamic_layout)"),
+    "magi2_cara_i2v_540p_w4a8": ("cuda_graph=OFF(streamed_blocks)", "cuda_graph=OFF(dynamic_layout)"),
+    "magi2_cara_t2v_540p_exl3": ("cuda_graph=OFF(streamed_blocks)", "cuda_graph=OFF(dynamic_layout)"),
+    "magi2_serve_v2_soak_gpu": ("cuda_graph=OFF(streamed_blocks)", "cuda_graph=OFF(dynamic_layout)"),
 }
 
 _H3_REF2VA_BASE: tuple[str, ...] = (
@@ -508,13 +518,75 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+_MOE_RES_CACHE_RE = re.compile(r"^ON\(layers=([^,]+),skips=([^,]+),saved_gb=([^)]+)\)$")
+_MOE_EXPERTS_RE = re.compile(r"^ON\(vram=([^,]+),ram=([^,]+),disk=([^,]+),stage=([^)]+)\)$")
+_NONNEG_INT_RE = re.compile(r"^\d+$")
+_INT_RATIO_RE = re.compile(r"^(\d+)/(\d+)$")
+_SM_ARCH_RE = re.compile(r"^sm_(\d+)[a-z]?$", re.IGNORECASE)
+
+REMOTE_FS_TYPES: frozenset[str] = frozenset(
+    {"nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "ceph", "lustre", "glusterfs", "9p", "virtiofs", "fuse"}
+)
+RAM_FIT_HEADROOM = 0.85
+SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+LEDGER_INDEX_HEADER = (
+    "| Date (UTC) | Version | SHA | GPU | Backing | Tier | Cases | Status | Receipt |\n"
+    "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |\n"
+)
+
+
+def _finite_number(val: Any) -> float | None:
+    """Return finite float for int/float (excluding bool), else None."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _is_valid_nonneg(val: Any) -> float | None:
+    f = _finite_number(val)
+    if f is None or f < 0.0:
+        return None
+    return f
+
+
+def _is_valid_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return int(val)
+
+
+def _parse_nonneg_int_ratio(raw: str) -> tuple[int, int] | None:
+    m = _INT_RATIO_RE.match(raw)
+    if not m:
+        return None
+    num, den = int(m.group(1)), int(m.group(2))
+    if den <= 0:
+        return None
+    return num, den
+
+
+def _parse_sm_arch_cc(sm_arch: str | None) -> int | None:
+    if not sm_arch:
+        return None
+    m = _SM_ARCH_RE.match(str(sm_arch).strip())
+    return int(m.group(1)) if m else None
 
 
 def _strip_suffix_float(raw: str, suffix: str) -> float | None:
+    if not raw:
+        return None
+    s = raw[: -len(suffix)] if suffix and raw.endswith(suffix) else raw
     try:
-        return float(raw[: -len(suffix)] if suffix and raw.endswith(suffix) else raw)
+        val = float(s)
     except ValueError:
         return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
 
 
 def _file_sha256(path: Path | None) -> str:
@@ -537,6 +609,30 @@ def _read_tela_version() -> str:
     return "unknown"
 
 
+def _read_windows_memory_bytes() -> tuple[int, int] | None:
+    try:
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemoryStatusEx()
+        st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+            return int(st.ullTotalPhys), int(st.ullAvailPhys)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def _host_ram_total_mib() -> int:
     if sys.platform.startswith("linux"):
         try:
@@ -547,25 +643,9 @@ def _host_ram_total_mib() -> int:
         except OSError:
             pass
     if os.name == "nt":
-        try:
-            class _MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-            st = _MemoryStatusEx()
-            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
-                return int(st.ullTotalPhys // (1024 * 1024))
-        except (AttributeError, OSError):
-            pass
+        mem = _read_windows_memory_bytes()
+        if mem is not None:
+            return mem[0] // (1024 * 1024)
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
         pgsz = os.sysconf("SC_PAGE_SIZE")
@@ -574,6 +654,320 @@ def _host_ram_total_mib() -> int:
     except (AttributeError, ValueError, OSError):
         pass
     return 0
+
+
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _detect_mount_fstype(target_path: Path | None, mounts_text: str | None = None) -> tuple[str, str]:
+    if target_path is None:
+        return "unknown", ""
+    try:
+        resolved = str(target_path.resolve()) if target_path.exists() else os.path.abspath(str(target_path))
+    except OSError:
+        resolved = os.path.abspath(str(target_path))
+
+    if mounts_text is None:
+        if os.name == "nt":
+            drive = os.path.splitdrive(resolved)[0]
+            return "unknown", drive
+        try:
+            mounts_text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "unknown", ""
+
+    best_mp = ""
+    best_fs = "unknown"
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_mount_path(parts[1])
+        fs = parts[2].lower()
+        matches = (mp == "/") or (resolved == mp) or resolved.startswith(mp.rstrip("/") + "/")
+        if matches and len(mp) >= len(best_mp):
+            best_mp = mp
+            best_fs = fs
+    return best_fs, best_mp
+
+
+def _measure_model_bytes(path: Path | None) -> int | None:
+    if path is None or not path.exists():
+        return None
+    if path.is_file():
+        if path.name.endswith(".index.json"):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                wmap = doc.get("weight_map") if isinstance(doc, dict) else None
+                if isinstance(wmap, dict) and wmap:
+                    total = 0
+                    found = 0
+                    for shard_name in sorted({str(v) for v in wmap.values() if isinstance(v, str)}):
+                        shard_p = path.parent / shard_name
+                        if shard_p.is_file():
+                            with contextlib.suppress(OSError):
+                                total += shard_p.stat().st_size
+                                found += 1
+                    if found > 0:
+                        return total
+            except (OSError, json.JSONDecodeError):
+                pass
+        m = SPLIT_GGUF_RE.match(path.name)
+        if m:
+            prefix, _, total_s = m.groups()
+            total = 0
+            found = 0
+            for shard in path.parent.glob(f"{glob.escape(prefix)}-*-of-{glob.escape(total_s)}.gguf"):
+                try:
+                    total += shard.stat().st_size
+                    found += 1
+                except OSError:
+                    continue
+            if found > 0:
+                return total
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+    if path.is_dir():
+        weight_total = 0
+        all_total = 0
+        with contextlib.suppress(OSError):
+            for entry in path.rglob("*"):
+                if not entry.is_file():
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                all_total += sz
+                if entry.suffix.lower() in (".safetensors", ".gguf", ".bin"):
+                    weight_total += sz
+        return weight_total if weight_total > 0 else (all_total if all_total > 0 else 0)
+    return None
+
+
+def _read_mem_available_bytes(meminfo_text: str | None = None) -> int | None:
+    if meminfo_text is None:
+        if os.name == "nt":
+            mem = _read_windows_memory_bytes()
+            return mem[1] if mem is not None else None
+        try:
+            meminfo_text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    m = re.search(r"MemAvailable:\s+(\d+)\s+kB", meminfo_text)
+    if not m:
+        m = re.search(r"MemFree:\s+(\d+)\s+kB", meminfo_text)
+    return int(m.group(1)) * 1024 if m else None
+
+
+def _parse_cgroup_bytes(raw: str | None, *, allow_zero: bool = False) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s or s == "max":
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    if val < 0 or (not allow_zero and val == 0) or val >= (1 << 60):
+        return None
+    return val
+
+
+def _reclaimable_file_bytes(stat_text: str | None) -> int:
+    if not stat_text:
+        return 0
+    fields: dict[str, int] = {}
+    keys = ("inactive_file", "active_file", "file_dirty", "file_writeback", "dirty", "writeback")
+    for line in stat_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in keys:
+            with contextlib.suppress(ValueError):
+                fields[parts[0]] = int(parts[1])
+    total_file = fields.get("inactive_file", 0) + fields.get("active_file", 0)
+    dirty = fields.get("file_dirty", fields.get("dirty", 0))
+    writeback = fields.get("file_writeback", fields.get("writeback", 0))
+    return max(0, total_file - dirty - writeback)
+
+
+def _read_optional_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _cgroup_ancestor_dirs(base: Path, rel_path: str) -> list[Path]:
+    dirs: list[Path] = [base]
+    for part in rel_path.strip("/").split("/"):
+        if not part or part == ".":
+            continue
+        if part == ".." or len(dirs) >= 64:
+            return []
+        dirs.append(dirs[-1] / part)
+    return dirs
+
+
+def _walk_cgroup_limits(
+    dirs: list[Path],
+    *,
+    max_file: str,
+    cur_file: str,
+) -> tuple[int | None, int | None]:
+    tightest_limit: int | None = None
+    tightest_avail: int | None = None
+    for d in reversed(dirs):
+        lim = _parse_cgroup_bytes(_read_optional_text(d / max_file))
+        if lim is None:
+            continue
+        cur = _parse_cgroup_bytes(_read_optional_text(d / cur_file), allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(_read_optional_text(d / "memory.stat"))
+        used = max(0, cur - reclaim)
+        avail = max(0, lim - used)
+        tightest_limit = lim if tightest_limit is None else min(tightest_limit, lim)
+        tightest_avail = avail if tightest_avail is None else min(tightest_avail, avail)
+    return tightest_limit, tightest_avail
+
+
+def _read_cgroup_memory(
+    *,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[int | None, int | None]:
+    if cgroup_max_text is not None:
+        lim = _parse_cgroup_bytes(cgroup_max_text)
+        if lim is None:
+            return None, None
+        cur = _parse_cgroup_bytes(cgroup_current_text, allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(cgroup_stat_text)
+        used = max(0, cur - reclaim)
+        return lim, max(0, lim - used)
+
+    if os.name == "nt":
+        return None, None
+
+    proc_text = _read_optional_text(proc_cgroup_path)
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
+    if proc_text:
+        for line in proc_text.splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier, controllers, rel = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if hier == "0" and not controllers and v2_rel is None:
+                v2_rel = rel
+            elif "memory" in controllers.split(",") and v1_mem_rel is None:
+                v1_mem_rel = rel
+
+    if v2_rel is not None:
+        v2_dirs = _cgroup_ancestor_dirs(cgroup_root, v2_rel)
+        lim, avail = _walk_cgroup_limits(v2_dirs, max_file="memory.max", cur_file="memory.current")
+        if lim is not None:
+            return lim, avail
+
+    v1_base = cgroup_root / "memory"
+    v1_dirs = _cgroup_ancestor_dirs(v1_base, v1_mem_rel) if v1_mem_rel is not None else [v1_base]
+    return _walk_cgroup_limits(v1_dirs, max_file="memory.limit_in_bytes", cur_file="memory.usage_in_bytes")
+
+
+def collect_backing_info(
+    model_path: Path | None,
+    *,
+    mounts_text: str | None = None,
+    meminfo_text: str | None = None,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    model_size_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Classify host backing tier (ram | nvme_mmap | nfs_mmap | unknown) with exact seppia keys."""
+    gib = 1024.0 ** 3
+    fs_type, mount_point = _detect_mount_fstype(model_path, mounts_text=mounts_text)
+    size_bytes = model_size_bytes if model_size_bytes is not None else _measure_model_bytes(model_path)
+    mem_avail = _read_mem_available_bytes(meminfo_text=meminfo_text)
+    cg_limit, cg_avail = _read_cgroup_memory(
+        cgroup_max_text=cgroup_max_text,
+        cgroup_current_text=cgroup_current_text,
+        cgroup_stat_text=cgroup_stat_text,
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
+
+    if mem_avail is not None and cg_avail is not None:
+        eff_ram = min(mem_avail, cg_avail)
+        ram_source = "cgroup memory.max" if cg_avail < mem_avail else "host MemAvailable"
+    elif cg_avail is not None:
+        eff_ram = cg_avail
+        ram_source = "cgroup memory.max"
+    elif mem_avail is not None:
+        eff_ram = mem_avail
+        ram_source = "host MemAvailable"
+    else:
+        eff_ram = None
+        ram_source = "unavailable"
+
+    is_remote_fs = fs_type in REMOTE_FS_TYPES or fs_type.startswith("fuse.")
+    if is_remote_fs:
+        tier = "nfs_mmap"
+        reason = f"remote/FUSE filesystem ({fs_type} on {mount_point or '?'})"
+    elif size_bytes is None or eff_ram is None:
+        tier = "unknown"
+        reason = "missing model size or host/cgroup memory stats"
+    elif size_bytes > int(eff_ram * RAM_FIT_HEADROOM):
+        tier = "nvme_mmap"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB > {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+    else:
+        tier = "ram"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB fits within {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+
+    return {
+        "tier": tier,
+        "fs_type": fs_type,
+        "mount_point": mount_point,
+        "model_size_gib": round(size_bytes / gib, 2) if size_bytes is not None else None,
+        "mem_available_gib": round(mem_avail / gib, 2) if mem_avail is not None else None,
+        "cgroup_limit_gib": round(cg_limit / gib, 2) if cg_limit is not None else None,
+        "effective_ram_gib": round(eff_ram / gib, 2) if eff_ram is not None else None,
+        "reason": reason,
+    }
+
+
+def _select_primary_model_path(manifest: dict[str, Path], cases: list[dict[str, Any]]) -> Path | None:
+    best_path: Path | None = None
+    best_bytes = -1
+    seen: set[Path] = set()
+    for spec in cases:
+        for slot in spec.get("required_slots", ()):
+            p = manifest.get(slot)
+            if p is None or p in seen or not p.exists():
+                continue
+            seen.add(p)
+            sz = _measure_model_bytes(p)
+            if sz is not None and sz > best_bytes:
+                best_bytes = sz
+                best_path = p
+    return best_path
 
 
 def probe_gpu_metadata() -> dict[str, Any]:
@@ -637,10 +1031,16 @@ def probe_competing_gpu_pids(ignore_pids: set[int] | None = None) -> list[int]:
         return []
 
 
-def collect_metadata(tela_bin: Path | None, page_cache: str = "warm") -> dict[str, Any]:
-    gpu = probe_gpu_metadata()
+def collect_metadata(
+    tela_bin: Path | None,
+    page_cache: str = "warm",
+    *,
+    model_path: Path | None = None,
+    gpu_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    gpu = dict(gpu_meta) if gpu_meta is not None else probe_gpu_metadata()
     os_name = "windows" if os.name == "nt" else ("linux" if sys.platform.startswith("linux") else platform.system().lower())
-    return {
+    meta: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "git_sha": _git_rev(),
         "version": _read_tela_version(),
@@ -656,6 +1056,9 @@ def collect_metadata(tela_bin: Path | None, page_cache: str = "warm") -> dict[st
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "zero_tuning_flags": True,
     }
+    if model_path is not None:
+        meta["backing"] = collect_backing_info(model_path)
+    return meta
 
 
 def compute_tight_ram_targets(host_ram_mib: int) -> tuple[str, str]:
@@ -1133,6 +1536,7 @@ def discover_tela_bin() -> Path | None:
 def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     warns: list[str] = []
+    all_parse_errors: list[str] = []
     for raw_line in stderr_text.splitlines():
         line = raw_line.strip()
         if "[tela:perf:warn]" in line:
@@ -1142,26 +1546,65 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
         if "[tela:perf]" not in line:
             continue
         fields = dict(PERF_KV_RE.findall(line.partition("[tela:perf]")[2]))
+        parse_errors: list[str] = []
+
         streamed, total_blocks = 0, 0
-        if "/" in fields.get("streamed_blocks", ""):
-            s_part, t_part = fields["streamed_blocks"].split("/", 1)
-            if s_part.isdigit() and t_part.isdigit():
-                streamed, total_blocks = int(s_part), int(t_part)
-        peak_vram_gib = _strip_suffix_float(fields.get("peak_vram", ""), "GiB")
-        enc_s = _strip_suffix_float(fields.get("enc", ""), "s") or 0.0
-        dit_s = _strip_suffix_float(fields.get("dit", ""), "s") or 0.0
-        vae_s = _strip_suffix_float(fields.get("vae", ""), "s") or 0.0
-        load_s = _strip_suffix_float(fields.get("load", ""), "s") or 0.0
-        total_s = _strip_suffix_float(fields.get("total", ""), "s") or 0.0
-        records.append({
+        if "streamed_blocks" in fields:
+            sb_raw = fields["streamed_blocks"]
+            sb_pair = _parse_nonneg_int_ratio(sb_raw)
+            if sb_pair is not None:
+                streamed, total_blocks = sb_pair
+            else:
+                parse_errors.append(f"malformed streamed_blocks={sb_raw!r}")
+
+        def _parse_timing(key: str, suffix: str) -> float:
+            if key not in fields:
+                return 0.0
+            raw_v = fields[key]
+            val = _strip_suffix_float(raw_v, suffix)
+            if val is None:
+                parse_errors.append(f"malformed {key}={raw_v!r}")
+                return 0.0
+            return val
+
+        peak_vram_gib: float | None = None
+        if "peak_vram" in fields:
+            raw_pv = fields["peak_vram"]
+            peak_vram_gib = _strip_suffix_float(raw_pv, "GiB")
+            if peak_vram_gib is None:
+                parse_errors.append(f"malformed peak_vram={raw_pv!r}")
+
+        enc_s = _parse_timing("enc", "s")
+        dit_s = _parse_timing("dit", "s")
+        vae_s = _parse_timing("vae", "s")
+        load_s = _parse_timing("load", "s")
+        total_s = _parse_timing("total", "s")
+
+        text_evictions = 0
+        if "text_evictions" in fields:
+            raw_te = fields["text_evictions"]
+            if _NONNEG_INT_RE.match(raw_te):
+                text_evictions = int(raw_te)
+            else:
+                parse_errors.append(f"malformed text_evictions={raw_te!r}")
+
+        heap_parks = 0
+        if "heap_parks" in fields:
+            raw_hp = fields["heap_parks"]
+            if _NONNEG_INT_RE.match(raw_hp):
+                heap_parks = int(raw_hp)
+            else:
+                parse_errors.append(f"malformed heap_parks={raw_hp!r}")
+
+        rec: dict[str, Any] = {
             "qkv_chunk": fields.get("qkv_chunk", "N/A"),
             "quant_norm": fields.get("quant_norm", "N/A"),
             "attn_gate": fields.get("attn_gate", "N/A"),
             "swiglu_quant": fields.get("swiglu_quant", "N/A"),
             "mlp_gate": fields.get("mlp_gate", "N/A"),
             "cuda_graph": fields.get("cuda_graph", "N/A"),
-            "text_evictions": int(fields["text_evictions"]) if fields.get("text_evictions", "").isdigit() else 0,
-            "heap_parks": int(fields["heap_parks"]) if fields.get("heap_parks", "").isdigit() else 0,
+            "text_evictions": text_evictions,
+            "heap_parks": heap_parks,
             "streamed_blocks": streamed,
             "total_blocks": total_blocks,
             "enc_s": enc_s,
@@ -1178,8 +1621,84 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
             },
             "peak_vram_mib": round(peak_vram_gib * 1024.0, 1) if peak_vram_gib is not None else None,
             "vram_plan": fields.get("vram_plan", ""),
-        })
-    return {"records": records, "perf_warns": warns}
+        }
+
+        # Additive canonical MoE keys (Schema v2, 100% optional for dense models).
+        if "moe_res_cache" in fields:
+            raw_rc = fields["moe_res_cache"]
+            if raw_rc == "OFF":
+                rec["moe_res_cache"] = "OFF"
+            else:
+                m_rc = _MOE_RES_CACHE_RE.match(raw_rc)
+                if m_rc:
+                    layers_pair = _parse_nonneg_int_ratio(m_rc.group(1))
+                    skips_pair = _parse_nonneg_int_ratio(m_rc.group(2))
+                    saved_gb = _strip_suffix_float(m_rc.group(3), "")
+                    if layers_pair is not None and skips_pair is not None and saved_gb is not None:
+                        rec["moe_res_cache"] = raw_rc
+                        rec["moe_res_cache_layers"] = f"{layers_pair[0]}/{layers_pair[1]}"
+                        rec["moe_res_cache_skips"] = f"{skips_pair[0]}/{skips_pair[1]}"
+                        rec["moe_res_cache_saved_gb"] = saved_gb
+                    else:
+                        parse_errors.append(f"malformed moe_res_cache={raw_rc!r}")
+                else:
+                    parse_errors.append(f"malformed moe_res_cache={raw_rc!r}")
+
+        if "moe_experts" in fields:
+            raw_ex = fields["moe_experts"]
+            if raw_ex == "OFF":
+                rec["moe_experts"] = "OFF"
+            else:
+                m_ex = _MOE_EXPERTS_RE.match(raw_ex)
+                if m_ex:
+                    vram_pair = _parse_nonneg_int_ratio(m_ex.group(1))
+                    ram_s, disk_s, stage_s = m_ex.group(2), m_ex.group(3), m_ex.group(4)
+                    if (
+                        vram_pair is not None
+                        and _NONNEG_INT_RE.match(ram_s)
+                        and _NONNEG_INT_RE.match(disk_s)
+                        and _NONNEG_INT_RE.match(stage_s)
+                    ):
+                        rec["moe_experts"] = raw_ex
+                        rec["moe_resident_slots"] = vram_pair[0]
+                        rec["moe_total_experts"] = vram_pair[1]
+                        rec["moe_ram_slots"] = int(ram_s)
+                        rec["moe_disk_slots"] = int(disk_s)
+                        rec["moe_stage_slots"] = int(stage_s)
+                    else:
+                        parse_errors.append(f"malformed moe_experts={raw_ex!r}")
+                else:
+                    parse_errors.append(f"malformed moe_experts={raw_ex!r}")
+
+        if "moe_hit_pct" in fields:
+            raw_hit = fields["moe_hit_pct"]
+            hit_v = _strip_suffix_float(raw_hit, "%")
+            if hit_v is not None and 0.0 <= hit_v <= 100.0:
+                rec["moe_hit_pct"] = hit_v
+            else:
+                parse_errors.append(f"malformed moe_hit_pct={raw_hit!r}")
+
+        if "moe_t2_gb" in fields:
+            raw_t2 = fields["moe_t2_gb"]
+            t2_v = _strip_suffix_float(raw_t2, "")
+            if t2_v is not None:
+                rec["moe_t2_gb"] = t2_v
+            else:
+                parse_errors.append(f"malformed moe_t2_gb={raw_t2!r}")
+
+        if "moe_active_avg" in fields:
+            raw_act = fields["moe_active_avg"]
+            act_v = _strip_suffix_float(raw_act, "")
+            if act_v is not None:
+                rec["moe_active_avg"] = act_v
+            else:
+                parse_errors.append(f"malformed moe_active_avg={raw_act!r}")
+
+        if parse_errors:
+            rec["perf_parse_errors"] = parse_errors
+            all_parse_errors.extend(parse_errors)
+        records.append(rec)
+    return {"records": records, "perf_warns": warns, "perf_parse_errors": all_parse_errors}
 
 
 _CASE_SPECS_BY_ID: dict[str, dict[str, Any]] = {spec["id"]: spec for spec in CASE_SPECS}
@@ -1210,12 +1729,34 @@ def evaluate_case_floors(case_id: str, metrics: dict[str, Any], policy: dict[str
     failures: list[str] = []
     if metrics.get("exclusive_gpu") is False:
         failures.append(f"{case_id}: GPU was NOT exclusive (competing compute PIDs contaminated timing/VRAM)")
+    if parse_errs := metrics.get("perf_parse_errors"):
+        failures.append(f"{case_id}: malformed [tela:perf] tokens: {parse_errs}")
+
+    # Guard all non-negative numeric metrics against NaN/Inf/bool/negative values.
+    for key in (
+        "dit_s", "total_s", "wall_ms", "peak_vram_mib", "peak_host_rss_mib",
+        "moe_hit_pct", "moe_t2_gb", "moe_active_avg", "moe_res_cache_saved_gb", "ssd_read_gb",
+    ):
+        raw_v = metrics.get(key)
+        if raw_v is None:
+            continue
+        fv = _is_valid_nonneg(raw_v)
+        if fv is None or (key == "moe_hit_pct" and fv > 100.0):
+            failures.append(f"{case_id}: invalid {key}={raw_v!r}")
+    for key in ("audio_rms_dbfs", "audio_comb_40hz_db"):
+        raw_v = metrics.get(key)
+        if raw_v is not None and _finite_number(raw_v) is None:
+            failures.append(f"{case_id}: invalid {key}={raw_v!r}")
+
     allowed_prefixes = allowed_warn_prefixes_for_case(case_id)
     if unexpected := filter_unexpected_perf_warns(metrics.get("perf_warns") or [], allowed_prefixes):
         failures.append(f"{case_id}: unexpected [tela:perf:warn]: {unexpected}")
-    if "heap_parks" in metrics and not any(p.startswith("heap_parks=") for p in allowed_prefixes):
-        if int(metrics["heap_parks"]) > int(pol["max_heap_parks"]):
-            failures.append(f"{case_id}: heap_parks={int(metrics['heap_parks'])} > {int(pol['max_heap_parks'])}")
+    if "heap_parks" in metrics and metrics["heap_parks"] is not None:
+        hp = _is_valid_nonneg_int(metrics["heap_parks"])
+        if hp is None:
+            failures.append(f"{case_id}: invalid heap_parks={metrics['heap_parks']!r}")
+        elif not any(p.startswith("heap_parks=") for p in allowed_prefixes) and hp > int(pol["max_heap_parks"]):
+            failures.append(f"{case_id}: heap_parks={hp} > {int(pol['max_heap_parks'])}")
     for key in ("latent_compare", "request_compare", "quant_compare"):
         if metrics.get(key) is not None and not bool(metrics[key].get("passed")):
             failures.append(f"{case_id}: {key} failed: {metrics[key].get('failures', [])}")
@@ -1223,12 +1764,24 @@ def evaluate_case_floors(case_id: str, metrics: dict[str, Any], policy: dict[str
         for mf in metrics["media_failures"]:
             failures.append(f"{case_id}: media: {mf}")
     nf = metrics.get("noise_floor")
-    if isinstance(nf, dict) and nf.get("laplacian_energy") is not None and float(nf["laplacian_energy"]) <= 0.0:
-        failures.append(f"{case_id}: laplacian_energy={float(nf['laplacian_energy']):.4f} <= 0.0 (collapsed/flat output)")
-    if metrics.get("vram_leak_mb") is not None and float(metrics["vram_leak_mb"]) > float(pol["max_vram_leak_mb"]):
-        failures.append(f"{case_id}: vram_leak_mb={float(metrics['vram_leak_mb']):.2f} > {float(pol['max_vram_leak_mb']):.2f}")
-    if metrics.get("orphan_count") is not None and int(metrics["orphan_count"]) > int(pol["max_orphans"]):
-        failures.append(f"{case_id}: orphan_count={int(metrics['orphan_count'])} > {int(pol['max_orphans'])}")
+    if isinstance(nf, dict) and nf.get("laplacian_energy") is not None:
+        lap_v = _finite_number(nf["laplacian_energy"])
+        if lap_v is None:
+            failures.append(f"{case_id}: invalid laplacian_energy={nf['laplacian_energy']!r}")
+        elif lap_v <= 0.0:
+            failures.append(f"{case_id}: laplacian_energy={lap_v:.4f} <= 0.0 (collapsed/flat output)")
+    if metrics.get("vram_leak_mb") is not None:
+        leak_v = _is_valid_nonneg(metrics["vram_leak_mb"])
+        if leak_v is None:
+            failures.append(f"{case_id}: invalid vram_leak_mb={metrics['vram_leak_mb']!r}")
+        elif leak_v > float(pol["max_vram_leak_mb"]):
+            failures.append(f"{case_id}: vram_leak_mb={leak_v:.2f} > {float(pol['max_vram_leak_mb']):.2f}")
+    if metrics.get("orphan_count") is not None:
+        orph = _is_valid_nonneg_int(metrics["orphan_count"])
+        if orph is None:
+            failures.append(f"{case_id}: invalid orphan_count={metrics['orphan_count']!r}")
+        elif orph > int(pol["max_orphans"]):
+            failures.append(f"{case_id}: orphan_count={orph} > {int(pol['max_orphans'])}")
     if metrics.get("oom_killed"):
         failures.append(f"{case_id}: cgroup OOM kill detected")
     return failures
@@ -1267,6 +1820,12 @@ def check_same_silicon_metadata(
             mismatches.append(f"current metadata.{key} missing/unknown ({current_meta.get(key)!r})")
         elif b_val != c_val:
             mismatches.append(f"metadata.{key} mismatch: baseline={b_val!r} vs current={c_val!r}")
+    b_backing = baseline_meta.get("backing")
+    c_backing = current_meta.get("backing")
+    b_tier = str(b_backing.get("tier") or "").strip() if isinstance(b_backing, dict) else ""
+    c_tier = str(c_backing.get("tier") or "").strip() if isinstance(c_backing, dict) else ""
+    if b_tier and c_tier and b_tier != c_tier:
+        mismatches.append(f"metadata.backing.tier mismatch: baseline={b_tier!r} vs current={c_tier!r}")
     return mismatches
 
 
@@ -1282,9 +1841,10 @@ def compare_against_baseline(
     label_prefix: str = "",
 ) -> tuple[list[str], bool]:
     """Compare current cases against baseline_doc. Returns (failures, is_silicon_mismatch)."""
-    ver = int(baseline_doc.get("schema_version") or 0)
+    ver_raw = baseline_doc.get("schema_version")
+    ver = ver_raw if (not isinstance(ver_raw, bool) and isinstance(ver_raw, int)) else 0
     if ver not in (1, SCHEMA_VERSION):
-        return [f"{label_prefix}baseline schema_version={baseline_doc.get('schema_version')!r} unsupported (expected {SCHEMA_VERSION})"], False
+        return [f"{label_prefix}baseline schema_version={ver_raw!r} unsupported (expected {SCHEMA_VERSION})"], False
     if baseline_doc.get("dry_run"):
         return [f"{label_prefix}baseline JSON was produced by --dry-run (refusing non-measured baseline)"], False
     if baseline_doc.get("partial_subset") and not allow_subset:
@@ -1323,7 +1883,23 @@ def compare_against_baseline(
                 if bv and cv and bv != cv:
                     return [f"{label_prefix}SAME-SILICON GUARD FAILED: {cid}.{field} baseline={bv!r} != current={cv!r}"], True
 
-        # Skip timing/VRAM ratchets when --quality-only / --allow-cross-arch OR case is expected_fail.
+        # Always guard non-negative metrics on both sides against NaN/Inf/bool/negative values.
+        for metric in (
+            "dit_s", "total_s", "wall_ms", "peak_vram_mib", "peak_host_rss_mib",
+            "moe_hit_pct", "moe_t2_gb", "moe_active_avg", "ssd_read_gb",
+        ):
+            b_raw = b.get(metric)
+            c_raw = cur.get(metric)
+            if b_raw is not None:
+                bv = _is_valid_nonneg(b_raw)
+                if bv is None or (metric == "moe_hit_pct" and bv > 100.0):
+                    failures.append(f"{label_prefix}{cid}: invalid baseline {metric}={b_raw!r}")
+            if c_raw is not None:
+                cv = _is_valid_nonneg(c_raw)
+                if cv is None or (metric == "moe_hit_pct" and cv > 100.0):
+                    failures.append(f"{label_prefix}{cid}: invalid current {metric}={c_raw!r}")
+
+        # Skip timing/VRAM/MoE-cache ratchets when --quality-only / --allow-cross-arch OR case is expected_fail.
         if not cross and cur.get("status") != "EXPECTED_FAIL":
             for metric, ratio_key, unit in (
                 ("dit_s", "max_dit_ratio", "s"),
@@ -1332,26 +1908,129 @@ def compare_against_baseline(
                 ("peak_vram_mib", "max_vram_ratio", "MiB"),
                 ("peak_host_rss_mib", "max_rss_ratio", "MiB"),
             ):
-                if metric in b and b[metric] is not None and float(b[metric]) > 0.0 and cur.get(metric) is not None:
-                    base_v, cur_v = float(b[metric]), float(cur[metric])
-                    limit = base_v * float(pol[ratio_key])
-                    if cur_v > limit:
-                        failures.append(
-                            f"{label_prefix}{cid}: {metric}={cur_v:.3f}{unit} > {pol[ratio_key]:.2f}x baseline ({base_v:.3f}{unit}, max={limit:.3f}{unit})"
-                        )
-            if "streamed_blocks" in b and cur.get("streamed_blocks") is not None and int(cur["streamed_blocks"]) > int(b["streamed_blocks"]):
-                failures.append(f"{label_prefix}{cid}: streamed_blocks={int(cur['streamed_blocks'])} > baseline {int(b['streamed_blocks'])}")
+                base_v = _is_valid_nonneg(b.get(metric)) if b.get(metric) is not None else None
+                cur_v = _is_valid_nonneg(cur.get(metric)) if cur.get(metric) is not None else None
+                if base_v is not None and base_v > 0.0:
+                    if cur.get(metric) is None:
+                        failures.append(f"{label_prefix}{cid}: baseline has {metric}={base_v:.3f}{unit} but current is missing/None")
+                    elif cur_v is not None:
+                        ratio = _is_valid_nonneg(pol.get(ratio_key))
+                        if ratio is None or ratio <= 0.0:
+                            failures.append(f"{label_prefix}{cid}: invalid policy {ratio_key}={pol.get(ratio_key)!r}")
+                        else:
+                            limit = base_v * ratio
+                            if cur_v > limit + 1e-12:
+                                failures.append(
+                                    f"{label_prefix}{cid}: {metric}={cur_v:.3f}{unit} > {ratio:.2f}x baseline ({base_v:.3f}{unit}, max={limit:.3f}{unit})"
+                                )
+
+            # streamed_blocks guard (both sides validated as non-bool non-negative ints).
+            b_sb_raw = b.get("streamed_blocks")
+            c_sb_raw = cur.get("streamed_blocks")
+            b_sb = _is_valid_nonneg_int(b_sb_raw) if b_sb_raw is not None else None
+            c_sb = _is_valid_nonneg_int(c_sb_raw) if c_sb_raw is not None else None
+            if b_sb_raw is not None and b_sb is None:
+                failures.append(f"{label_prefix}{cid}: invalid baseline streamed_blocks={b_sb_raw!r}")
+            if c_sb_raw is not None and c_sb is None:
+                failures.append(f"{label_prefix}{cid}: invalid current streamed_blocks={c_sb_raw!r}")
+            if b_sb is not None:
+                if c_sb_raw is None:
+                    failures.append(f"{label_prefix}{cid}: baseline has streamed_blocks={b_sb} but current is missing/None")
+                elif c_sb is not None and c_sb > b_sb:
+                    failures.append(f"{label_prefix}{cid}: streamed_blocks={c_sb} > baseline {b_sb}")
+
+            # MoE hit-rate and Tier-2 transfer ratchets (fail-closed on asymmetric MoE drop).
+            b_hit = _is_valid_nonneg(b.get("moe_hit_pct")) if b.get("moe_hit_pct") is not None else None
+            c_hit = _is_valid_nonneg(cur.get("moe_hit_pct")) if cur.get("moe_hit_pct") is not None else None
+            if b_hit is not None and b_hit <= 100.0:
+                if cur.get("moe_hit_pct") is None:
+                    failures.append(
+                        f"{label_prefix}{cid}: baseline had MoE active (moe_hit_pct={b_hit:.2f}) but current dropped moe_hit_pct"
+                    )
+                elif c_hit is not None and c_hit <= 100.0:
+                    min_delta = _finite_number(pol.get("min_moe_hit_pct_delta"))
+                    if min_delta is None:
+                        failures.append(f"{label_prefix}{cid}: invalid policy min_moe_hit_pct_delta={pol.get('min_moe_hit_pct_delta')!r}")
+                    else:
+                        delta_hit = c_hit - b_hit
+                        if delta_hit < min_delta - 1e-12:
+                            failures.append(
+                                f"{label_prefix}{cid}: moe_hit_pct regressed {delta_hit:+.2f}pp "
+                                f"({b_hit:.2f}% -> {c_hit:.2f}%, min delta {min_delta:+.2f}pp)"
+                            )
+
+            b_t2 = _is_valid_nonneg(b.get("moe_t2_gb")) if b.get("moe_t2_gb") is not None else None
+            c_t2 = _is_valid_nonneg(cur.get("moe_t2_gb")) if cur.get("moe_t2_gb") is not None else None
+            if b_t2 is not None:
+                if cur.get("moe_t2_gb") is None:
+                    failures.append(
+                        f"{label_prefix}{cid}: baseline had moe_t2_gb={b_t2:.3f} but current dropped moe_t2_gb"
+                    )
+                elif c_t2 is not None:
+                    if b_t2 == 0.0:
+                        if c_t2 > 0.0:
+                            failures.append(
+                                f"{label_prefix}{cid}: moe_t2_gb regressed from 0.000 GB to {c_t2:.3f} GB"
+                            )
+                    else:
+                        max_t2_ratio = _is_valid_nonneg(pol.get("max_moe_t2_gb_ratio"))
+                        if max_t2_ratio is None or max_t2_ratio <= 0.0:
+                            failures.append(f"{label_prefix}{cid}: invalid policy max_moe_t2_gb_ratio={pol.get('max_moe_t2_gb_ratio')!r}")
+                        else:
+                            t2_ratio = c_t2 / b_t2
+                            if t2_ratio > max_t2_ratio + 1e-12:
+                                failures.append(
+                                    f"{label_prefix}{cid}: moe_t2_gb={c_t2:.3f}GB > {max_t2_ratio:.2f}x baseline "
+                                    f"({b_t2:.3f}GB, ratio={t2_ratio:.4f}x)"
+                                )
 
         # Audio 40 Hz comb delta ratchet (checked in both same-silicon and quality-only modes).
-        b_comb = b.get("audio_comb_40hz_db")
-        c_comb = cur.get("audio_comb_40hz_db")
-        if b_comb is not None and c_comb is not None:
-            delta_db = float(c_comb) - float(b_comb)
-            if delta_db > float(pol["max_comb_40hz_delta_db"]):
-                failures.append(
-                    f"{label_prefix}{cid}: audio_comb_40hz_db regressed +{delta_db:.2f} dB "
-                    f"({float(b_comb):.2f} -> {float(c_comb):.2f} dB, max +{pol['max_comb_40hz_delta_db']:.1f} dB)"
-                )
+        b_comb_raw = b.get("audio_comb_40hz_db")
+        c_comb_raw = cur.get("audio_comb_40hz_db")
+        b_comb = _finite_number(b_comb_raw) if b_comb_raw is not None else None
+        c_comb = _finite_number(c_comb_raw) if c_comb_raw is not None else None
+        if b_comb_raw is not None and b_comb is None:
+            failures.append(f"{label_prefix}{cid}: invalid baseline audio_comb_40hz_db={b_comb_raw!r}")
+        if c_comb_raw is not None and c_comb is None:
+            failures.append(f"{label_prefix}{cid}: invalid current audio_comb_40hz_db={c_comb_raw!r}")
+        if b_comb is not None:
+            if c_comb_raw is None:
+                failures.append(f"{label_prefix}{cid}: baseline has audio_comb_40hz_db={b_comb:.2f} but current is missing/None")
+            elif c_comb is not None:
+                max_comb_delta = _is_valid_nonneg(pol.get("max_comb_40hz_delta_db"))
+                if max_comb_delta is None:
+                    failures.append(f"{label_prefix}{cid}: invalid policy max_comb_40hz_delta_db={pol.get('max_comb_40hz_delta_db')!r}")
+                else:
+                    delta_db = c_comb - b_comb
+                    if delta_db > max_comb_delta + 1e-12:
+                        failures.append(
+                            f"{label_prefix}{cid}: audio_comb_40hz_db regressed +{delta_db:.2f} dB "
+                            f"({b_comb:.2f} -> {c_comb:.2f} dB, max +{max_comb_delta:.1f} dB)"
+                        )
+
+        # Audio RMS loudness delta ratchet (|candidate - baseline| <= 1.0 dB when both present).
+        b_rms_raw = b.get("audio_rms_dbfs")
+        c_rms_raw = cur.get("audio_rms_dbfs")
+        b_rms = _finite_number(b_rms_raw) if b_rms_raw is not None else None
+        c_rms = _finite_number(c_rms_raw) if c_rms_raw is not None else None
+        if b_rms_raw is not None and b_rms is None:
+            failures.append(f"{label_prefix}{cid}: invalid baseline audio_rms_dbfs={b_rms_raw!r}")
+        if c_rms_raw is not None and c_rms is None:
+            failures.append(f"{label_prefix}{cid}: invalid current audio_rms_dbfs={c_rms_raw!r}")
+        if b_rms is not None:
+            if c_rms_raw is None:
+                failures.append(f"{label_prefix}{cid}: baseline has audio_rms_dbfs={b_rms:.2f} but current is missing/None")
+            elif c_rms is not None:
+                max_rms_delta = _is_valid_nonneg(pol.get("max_audio_rms_delta_db"))
+                if max_rms_delta is None:
+                    failures.append(f"{label_prefix}{cid}: invalid policy max_audio_rms_delta_db={pol.get('max_audio_rms_delta_db')!r}")
+                else:
+                    delta_rms = c_rms - b_rms
+                    if abs(delta_rms) > max_rms_delta + 1e-12:
+                        failures.append(
+                            f"{label_prefix}{cid}: audio_rms_dbfs drifted {delta_rms:+.2f} dB "
+                            f"({b_rms:.2f} -> {c_rms:.2f} dBFS, max ±{max_rms_delta:.1f} dB)"
+                        )
 
         # Noise-floor Laplacian & PSNR checks against baseline media metrics (extracting f0 RGB24 when media artifacts exist).
         b_nf, c_nf = b.get("noise_floor") or {}, cur.get("noise_floor") or {}
@@ -1369,25 +2048,35 @@ def compare_against_baseline(
                     cmp_fm = compute_frame_metrics_rgb24(c_dec[0], c_dec[1], c_dec[2], ref_rgb_bytes=b_dec[0])
                     c_nf = {**c_nf, **cmp_fm}
                     cur["noise_floor"] = c_nf
-        b_lap = b_nf.get("laplacian_energy")
-        c_lap = c_nf.get("laplacian_energy")
-        if c_lap is not None and float(c_lap) <= 0.0:
-            failures.append(f"{label_prefix}{cid}: laplacian_energy={float(c_lap):.4f} <= 0.0 (collapsed/flat output)")
+        b_lap_raw = b_nf.get("laplacian_energy")
+        c_lap_raw = c_nf.get("laplacian_energy")
+        b_lap = _finite_number(b_lap_raw) if b_lap_raw is not None else None
+        c_lap = _finite_number(c_lap_raw) if c_lap_raw is not None else None
+        if b_lap_raw is not None and b_lap is None:
+            failures.append(f"{label_prefix}{cid}: invalid baseline laplacian_energy={b_lap_raw!r}")
+        if c_lap_raw is not None and c_lap is None:
+            failures.append(f"{label_prefix}{cid}: invalid current laplacian_energy={c_lap_raw!r}")
+        if c_lap is not None and c_lap <= 0.0:
+            failures.append(f"{label_prefix}{cid}: laplacian_energy={c_lap:.4f} <= 0.0 (collapsed/flat output)")
         elif b_lap is not None and c_lap is not None:
-            if float(b_lap) <= 0.0:
-                failures.append(f"{label_prefix}{cid}: baseline laplacian_energy={float(b_lap):.4f} <= 0.0 (invalid baseline)")
+            if b_lap <= 0.0:
+                failures.append(f"{label_prefix}{cid}: baseline laplacian_energy={b_lap:.4f} <= 0.0 (invalid baseline)")
             else:
-                lap_ratio = float(c_lap) / float(b_lap)
-                if lap_ratio > float(pol["max_laplacian_ratio"]):
+                lap_ratio = c_lap / b_lap
+                if lap_ratio > float(pol["max_laplacian_ratio"]) + 1e-12:
                     failures.append(
                         f"{label_prefix}{cid}: laplacian_energy ratio={lap_ratio:.2f}x > {pol['max_laplacian_ratio']:.2f}x"
                     )
-        if c_nf.get("frame_psnr_vs_baseline") is not None:
+        c_psnr_raw = c_nf.get("frame_psnr_vs_baseline")
+        if c_psnr_raw is not None:
+            c_psnr = _is_valid_nonneg(c_psnr_raw)
             mode = str(cur.get("compare_mode") or b.get("compare_mode") or "tight")
             min_psnr = float(pol["min_psnr_quant_parity_db"] if mode == "quant" else pol["min_psnr_same_quant_db"])
-            if float(c_nf["frame_psnr_vs_baseline"]) < min_psnr:
+            if c_psnr is None:
+                failures.append(f"{label_prefix}{cid}: invalid frame_psnr_vs_baseline={c_psnr_raw!r}")
+            elif c_psnr < min_psnr:
                 failures.append(
-                    f"{label_prefix}{cid}: frame_psnr_vs_baseline={float(c_nf['frame_psnr_vs_baseline']):.2f} dB < {min_psnr:.1f} dB"
+                    f"{label_prefix}{cid}: frame_psnr_vs_baseline={c_psnr:.2f} dB < {min_psnr:.1f} dB"
                 )
 
         mode = str(cur.get("compare_mode") or b.get("compare_mode") or "tight")
@@ -1416,15 +2105,17 @@ def format_comparison_markdown(
     ]
 
     def _fmt_delta(cur_v: Any, base_v: Any, hwm_v: Any, fmt: str = ".2f") -> str:
-        if cur_v is None:
+        c = _finite_number(cur_v)
+        if c is None:
             return "—"
-        c = float(cur_v)
         parts = [f"{c:{fmt}}"]
-        if base_v is not None and float(base_v) > 0:
-            pct = 100.0 * (c - float(base_v)) / float(base_v)
+        bv = _finite_number(base_v)
+        if bv is not None and bv > 0.0:
+            pct = 100.0 * (c - bv) / bv
             parts.append(f"({pct:+.1f}%)")
-        if hwm_v is not None and float(hwm_v) > 0:
-            pct_h = 100.0 * (c - float(hwm_v)) / float(hwm_v)
+        hv = _finite_number(hwm_v)
+        if hv is not None and hv > 0.0:
+            pct_h = 100.0 * (c - hv) / hv
             parts.append(f"[hwm {pct_h:+.1f}%]")
         return " ".join(parts)
 
@@ -1433,9 +2124,11 @@ def format_comparison_markdown(
         b = b_cases.get(cid) or {}
         h = h_cases.get(cid) or {}
         budget = f"v={p.get('vram_budget', 'auto')},r={p.get('ram_budget', 'auto')}"
-        comb_s = "—" if cur.get("audio_comb_40hz_db") is None else f"{float(cur['audio_comb_40hz_db']):.2f}"
-        if b.get("audio_comb_40hz_db") is not None and cur.get("audio_comb_40hz_db") is not None:
-            comb_s += f" ({float(cur['audio_comb_40hz_db']) - float(b['audio_comb_40hz_db']):+.2f})"
+        c_comb = _finite_number(cur.get("audio_comb_40hz_db"))
+        b_comb = _finite_number(b.get("audio_comb_40hz_db"))
+        comb_s = "—" if c_comb is None else f"{c_comb:.2f}"
+        if b_comb is not None and c_comb is not None:
+            comb_s += f" ({c_comb - b_comb:+.2f})"
         lines.append(
             f"| `{cid}` | `{p.get('model_family', cur.get('family', '?'))}` | `{p.get('quant', '?')}` | "
             f"`{p.get('lora_mode', '?')}` | `{p.get('spark', '?')}` | `{budget}` | "
@@ -1605,6 +2298,7 @@ def validate_manifest_for_cases(
     allow_missing: bool,
     check_exists: bool = True,
     host_os: str | None = None,
+    host_cc: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
     if tier == "release" and allow_missing:
         return [], {}, ["--allow-missing is forbidden with --tier release (must fail closed)"]
@@ -1613,6 +2307,10 @@ def validate_manifest_for_cases(
     for spec in cases:
         if cur_os not in spec.get("supported_os", ("linux", "windows")):
             skipped[spec["id"]] = f"unsupported on OS '{cur_os}' (requires {spec['supported_os']})"
+            continue
+        req_cc = int(spec.get("required_cc", 0) or 0)
+        if host_cc is not None and host_cc > 0 and req_cc > host_cc:
+            skipped[spec["id"]] = f"unsupported on sm_{host_cc} (requires sm_{req_cc}+)"
             continue
         missing = [
             f"{slot} ({'not in manifest' if slot not in manifest else f'missing path: {manifest[slot]}'})"
@@ -2191,11 +2889,11 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
         "audio_rms_dbfs": last_media_info.get("audio_rms_dbfs"),
         "media_failures": failures,
         "perf_warns": parsed_perf["perf_warns"],
+        "perf_parse_errors": parsed_perf["perf_parse_errors"],
         "last_perf": parsed_perf["records"][-1] if parsed_perf["records"] else {},
     }
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(out_path, result)
     return result
 
 
@@ -2203,6 +2901,8 @@ def _merge_serve_soak_doc(dst: dict[str, Any], soak_doc: dict[str, Any], all_war
     if soak_doc.get("last_perf"):
         dst.update(soak_doc["last_perf"])
     dst["perf_warns"] = [*all_warns, *(soak_doc.get("perf_warns") or [])]
+    if soak_parse_errs := soak_doc.get("perf_parse_errors"):
+        dst["perf_parse_errors"] = [*(dst.get("perf_parse_errors") or []), *soak_parse_errs]
     for k in (
         "media_path",
         "actual_nb_read_frames",
@@ -2228,6 +2928,152 @@ def _merge_serve_soak_doc(dst: dict[str, Any], soak_doc: dict[str, Any], all_war
         "clean_shutdown": soak_doc.get("clean_shutdown"),
         "post_free_vram_mib": soak_doc.get("post_free_vram_mib"),
     }
+
+
+def _atomic_write_json(out_path: Path, payload: Any) -> None:
+    """Serialize strict RFC 8259 JSON (allow_nan=False) and atomically replace out_path, cleaning .tmp on error."""
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, out_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def build_ledger_receipt_path(ledger_dir: Path, metadata: dict[str, Any]) -> Path:
+    """Derive canonical ledger receipt filename: v<ver>_release_gate_<gpu_tag>_<git_sha>.json."""
+    ver_raw = str(metadata.get("version") or _read_tela_version() or "unknown").strip()
+    ver = re.sub(r"[^A-Za-z0-9_.-]+", "_", ver_raw).strip("_") or "unknown"
+    gpu_tag = re.sub(
+        r"[^A-Za-z0-9_.-]+",
+        "_",
+        f"{metadata.get('sm_arch', 'unknown')}_{metadata.get('gpu_name', 'unknown')}",
+    ).strip("_") or "unknown"
+    git_sha = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(metadata.get("git_sha") or "unknown")).strip("_") or "unknown"
+    return ledger_dir / f"v{ver}_release_gate_{gpu_tag}_{git_sha}.json"
+
+
+def _md_cell(val: Any, default: str = "") -> str:
+    s = str(val if val is not None else default).replace("\r", " ").replace("\n", " ").replace("|", "/")
+    return s.strip() or default
+
+
+def append_ledger_index(ledger_dir: Path, receipt: dict[str, Any], receipt_path: Path) -> Path:
+    """Atomically append a summary row for receipt to <ledger_dir>/INDEX.md."""
+    meta = receipt.get("metadata") if isinstance(receipt.get("metadata"), dict) else {}
+    date_utc = _md_cell(str(meta.get("timestamp_utc") or receipt.get("timestamp_utc") or "")[:10], "unknown")
+    ver = _md_cell(meta.get("version") or _read_tela_version(), "unknown")
+    sha = _md_cell(meta.get("git_sha") or receipt.get("git_rev"), "unknown")
+    gpu_name = _md_cell(meta.get("gpu_name"), "unknown")
+    sm_arch = _md_cell(meta.get("sm_arch"), "unknown")
+    backing = meta.get("backing") if isinstance(meta.get("backing"), dict) else {}
+    backing_tier = _md_cell(backing.get("tier"), "unknown")
+    tier = _md_cell(receipt.get("tier"), "unknown")
+    cases = receipt.get("cases") if isinstance(receipt.get("cases"), dict) else {}
+    passed_cnt = sum(1 for c in cases.values() if isinstance(c, dict) and c.get("status") == "PASS")
+    status = _md_cell(receipt.get("status"), "PASS" if receipt.get("passed") else "FAIL")
+    row = (
+        f"| {date_utc} | `v{ver}` | `{sha}` | {gpu_name} ({sm_arch}) | `backing={backing_tier}` | "
+        f"`{tier}` | {passed_cnt}/{len(cases)} | `{status}` | `{receipt_path.name}` |"
+    )
+
+    index_path = ledger_dir / "INDEX.md"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = index_path.read_text(encoding="utf-8") if index_path.is_file() else ""
+    if not existing.strip():
+        updated = LEDGER_INDEX_HEADER + row + "\n"
+    elif "| Date (UTC) | Version | SHA |" in existing:
+        sep = "" if existing.endswith("\n") else "\n"
+        updated = existing + sep + row + "\n"
+    else:
+        sep = "\n" if existing.endswith("\n") else "\n\n"
+        updated = existing + sep + "## Release Gate Receipts\n\n" + LEDGER_INDEX_HEADER + row + "\n"
+
+    tmp = index_path.with_name(f"{index_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        os.replace(tmp, index_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    return index_path
+
+
+def _run_command_with_rusage(
+    cmd: list[str],
+    *,
+    timeout_s: float,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str, float | None]:
+    """Run cmd and sample child ssd_read_gb via os.wait4(proc.pid, 0) before reaping on POSIX (None on Windows)."""
+    if os.name == "nt" or not hasattr(os, "wait4"):
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False, env=env)
+        return int(proc.returncode), proc.stdout or "", proc.stderr or "", None
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain(pipe: Any, sink: list[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            sink.append(pipe.read())
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    timer = threading.Timer(timeout_s, _on_timeout) if timeout_s > 0 else None
+    if timer is not None:
+        timer.daemon = True
+        timer.start()
+
+    rusage: Any = None
+    try:
+        _, status, rusage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc.returncode is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=5.0)
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+
+    out_s = "".join(stdout_chunks)
+    err_s = "".join(stderr_chunks)
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout_s, output=out_s, stderr=err_s)
+
+    ssd_read_gb: float | None = None
+    if rusage is not None:
+        inblock = getattr(rusage, "ru_inblock", None)
+        if not isinstance(inblock, bool) and isinstance(inblock, (int, float)) and inblock >= 0:
+            gb = float(inblock) * 512.0 / 1e9
+            if math.isfinite(gb):
+                ssd_read_gb = round(gb, 6)
+    return int(proc.returncode), out_s, err_s, ssd_read_gb
 
 
 def _exec_guarded_command(marker_path: Path, child_cmd: list[str]) -> int:
@@ -2272,9 +3118,14 @@ def run_case(
     timeout_s: float = 900.0,
     guard_cmd: str | None = None,
     current_wave: int = 0,
+    capture_moe_telemetry: bool = False,
+    ledger_dir: Path | None = None,
 ) -> dict[str, Any]:
     plan = build_case_commands(spec, manifest, tela_bin, work_dir, guard_cmd=guard_cmd)
     xfail = int(spec.get("xfail_until_wave", 0)) > current_wave
+    telemetry_path: Path | None = None
+    if capture_moe_telemetry:
+        telemetry_path = (ledger_dir if ledger_dir is not None else resolve_ledger_dir(None)) / "telemetry" / f"{spec['id']}.moe_telemetry.json"
     base: dict[str, Any] = {
         "id": spec["id"],
         "family": spec["family"],
@@ -2289,26 +3140,35 @@ def run_case(
         "media_path": str(plan["media_path"]) if plan.get("media_path") else None,
         "request_path": str(plan["request_path"]) if plan.get("request_path") else None,
     }
+    if telemetry_path is not None:
+        base["moe_telemetry_path"] = str(telemetry_path)
     if dry_run:
         return {**base, "status": "DRY_RUN"}
 
     if plan.get("serve_soak_cfg") and plan.get("serve_soak_payload"):
-        Path(plan["serve_soak_cfg"]).write_text(
-            json.dumps(plan["serve_soak_payload"], indent=2) + "\n", encoding="utf-8"
-        )
+        _atomic_write_json(Path(plan["serve_soak_cfg"]), plan["serve_soak_payload"])
+
+    cmd_env: dict[str, str] | None = None
+    if telemetry_path is not None:
+        telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd_env = {**os.environ, "TELA_MOE_TELEMETRY_JSON": str(telemetry_path)}
 
     # Sample competing GPU PIDs inside the lock boundary when --guard-cmd is used.
     pre_pids = [] if guard_cmd else probe_competing_gpu_pids()
     guarded_exclusive = True
     t0 = time.monotonic()
     all_warns: list[str] = []
+    all_parse_errors: list[str] = []
+    ssd_reads: list[float] = []
     last_perf: dict[str, Any] = {}
     exit_code = 0
     for idx, cmd in enumerate(plan["commands"]):
         excl_marker = work_dir / f"{spec['id']}_excl_{idx}.json"
         exec_cmd = _wrap_for_exclusive_probe(cmd, guard_cmd, excl_marker) if guard_cmd else cmd
         try:
-            proc = subprocess.run(exec_cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            rc, stdout_s, stderr_s, cmd_ssd_gb = _run_command_with_rusage(
+                exec_cmd, timeout_s=timeout_s, env=cmd_env
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return {
                 **base,
@@ -2317,6 +3177,8 @@ def run_case(
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
                 "error": f"command failed to launch: {exc}",
             }
+        if cmd_ssd_gb is not None:
+            ssd_reads.append(cmd_ssd_gb)
         if guard_cmd and excl_marker.is_file():
             try:
                 em = json.loads(excl_marker.read_text(encoding="utf-8"))
@@ -2324,28 +3186,32 @@ def run_case(
             except (OSError, json.JSONDecodeError):
                 pass
             excl_marker.unlink(missing_ok=True)
-        parsed = parse_perf_lines(proc.stderr)
+        parsed = parse_perf_lines(stderr_s)
         all_warns.extend(parsed["perf_warns"])
+        all_parse_errors.extend(parsed["perf_parse_errors"])
         if parsed["records"]:
             last_perf = parsed["records"][-1]
-        if proc.returncode != 0:
-            exit_code = proc.returncode
-            err_tail = (proc.stderr or proc.stdout).strip()[-400:]
+        if rc != 0:
+            exit_code = rc
+            err_tail = (stderr_s or stdout_s).strip()[-400:]
             err_out: dict[str, Any] = {
                 **base,
                 "exit_code": exit_code,
                 "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "ssd_read_gb": round(sum(ssd_reads), 6) if ssd_reads else None,
                 "exclusive_gpu": (not pre_pids) and guarded_exclusive,
                 "perf_warns": all_warns,
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
-                "error": f"rc={proc.returncode}: {err_tail}",
+                "error": f"rc={rc}: {err_tail}",
             }
+            if all_parse_errors:
+                err_out["perf_parse_errors"] = all_parse_errors
             if (soak_out_p := plan.get("serve_soak_out")) and Path(soak_out_p).is_file():
                 try:
                     soak_doc = json.loads(Path(soak_out_p).read_text(encoding="utf-8"))
                     _merge_serve_soak_doc(err_out, soak_doc, all_warns)
                     if not err_tail and soak_doc.get("media_failures"):
-                        err_out["error"] = f"rc={proc.returncode}: {'; '.join(str(x) for x in soak_doc['media_failures'])}"
+                        err_out["error"] = f"rc={rc}: {'; '.join(str(x) for x in soak_doc['media_failures'])}"
                 except (OSError, json.JSONDecodeError):
                     pass
             return err_out
@@ -2353,9 +3219,12 @@ def run_case(
     post_pids = [] if guard_cmd else probe_competing_gpu_pids()
     base["exit_code"] = exit_code
     base["wall_ms"] = wall_ms
+    base["ssd_read_gb"] = round(sum(ssd_reads), 6) if ssd_reads else None
     base["exclusive_gpu"] = guarded_exclusive if guard_cmd else ((not pre_pids) and (not post_pids))
     base.update(last_perf)
     base["perf_warns"] = all_warns
+    if all_parse_errors:
+        base["perf_parse_errors"] = all_parse_errors
 
     for key, label in (
         ("latent_path", "latent output"),
@@ -2433,6 +3302,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--case", action="append", default=None, help="Filter by exact case id")
     p.add_argument("--work-dir", type=Path, default=None)
     p.add_argument("--ledger-dir", type=Path, default=None, help="Output ledger directory (or TELA_BENCH_LEDGER_DIR, default ./bench-ledger)")
+    p.add_argument(
+        "--capture-moe-telemetry",
+        action="store_true",
+        help="Capture per-head MoE telemetry JSON via TELA_MOE_TELEMETRY_JSON=<ledger>/telemetry/<cid>.moe_telemetry.json",
+    )
     p.add_argument("--guard-cmd", default=None, help="Per-case GPU lock command prefix (e.g. 'sfumato-guard gpu')")
     p.add_argument("--current-wave", type=int, default=0, help="Current wave number for xfail_until_wave promotion (default: 0)")
     p.add_argument("--page-cache", choices=("cold", "warm"), default="warm")
@@ -2494,8 +3368,15 @@ def main(argv: list[str] | None = None) -> int:
     if not selected:
         print("release_gate_gpu: error: no matching cases selected", file=sys.stderr)
         return 2
+    gpu_meta = probe_gpu_metadata()
+    host_cc = _parse_sm_arch_cc(gpu_meta.get("sm_arch"))
     runnable, skipped, manifest_errors = validate_manifest_for_cases(
-        manifest, selected, tier=args.tier, allow_missing=args.allow_missing, check_exists=not args.dry_run
+        manifest,
+        selected,
+        tier=args.tier,
+        allow_missing=args.allow_missing,
+        check_exists=not args.dry_run,
+        host_cc=host_cc,
     )
     if manifest_errors:
         for err in manifest_errors:
@@ -2513,7 +3394,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"release_gate_gpu: error: tela binary not found: {tela_bin}", file=sys.stderr)
         return 2
 
-    metadata = collect_metadata(None if args.dry_run else tela_bin, page_cache=args.page_cache)
+    primary_model = _select_primary_model_path(manifest, runnable)
+    metadata = collect_metadata(
+        None if args.dry_run else tela_bin,
+        page_cache=args.page_cache,
+        model_path=primary_model,
+        gpu_meta=gpu_meta,
+    )
+    ledger_dir = resolve_ledger_dir(args.ledger_dir)
     tmp_ctx = tempfile.TemporaryDirectory(prefix="tela_release_gate_") if args.work_dir is None else None
     work_dir = args.work_dir if args.work_dir is not None else Path(tmp_ctx.name)  # type: ignore[union-attr]
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2532,6 +3420,8 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout_s,
                 guard_cmd=args.guard_cmd,
                 current_wave=args.current_wave,
+                capture_moe_telemetry=args.capture_moe_telemetry,
+                ledger_dir=ledger_dir,
             )
             xfail = int(spec.get("xfail_until_wave", 0)) > args.current_wave
             if not args.dry_run and res.get("status") != "EXPECTED_FAIL":
@@ -2623,15 +3513,12 @@ def main(argv: list[str] | None = None) -> int:
 
         ledger_out: Path | None = None
         if not args.dry_run:
-            ledger_dir = resolve_ledger_dir(args.ledger_dir)
-            gpu_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{metadata['sm_arch']}_{metadata['gpu_name']}").strip("_")
-            ledger_out = ledger_dir / f"baseline_{metadata['git_sha']}_{gpu_tag}.json"
+            ledger_out = build_ledger_receipt_path(ledger_dir, metadata)
         for out_path in (args.json_out, args.record_baseline, ledger_out):
             if out_path is not None:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
-                tmp.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, out_path)
+                _atomic_write_json(out_path, receipt)
+        if ledger_out is not None:
+            append_ledger_index(ledger_dir, receipt, ledger_out)
         if silicon_mismatch:
             return 2
         return 0 if not failures else 1

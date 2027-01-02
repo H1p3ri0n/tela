@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -852,9 +853,9 @@ class ReleaseGateGpuTest(unittest.TestCase):
             encoding="utf-8",
         )
         with mock.patch.object(
-            rg.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(["cmd"], 1, stdout="", stderr=""),
+            rg,
+            "_run_command_with_rusage",
+            return_value=(1, "", "", 0.0),
         ), mock.patch.object(rg, "probe_competing_gpu_pids", return_value=[]):
             rc_res = rg.run_case(spec, manifest, Path("/fake/tela"), fail_work, dry_run=False)
         self.assertEqual(rc_res["status"], "ERROR")
@@ -1048,6 +1049,452 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertEqual(seen_probe_kwargs[0]["expected_audio_rate"], 44100)
         self.assertEqual(seen_probe_kwargs[0]["expected_audio_channels"], 2)
         self.assertAlmostEqual(float(seen_probe_kwargs[0]["max_audio_comb_40hz_db"]), 1.5)
+
+    def test_moe_perf_parsing_malformed_tokens_and_warn_allowlist(self) -> None:
+        # 1. Pre-MoE v2 line stays 100% clean (no moe_* keys, no parse errors).
+        pre_moe = (
+            "[tela:perf] qkv_chunk=ON quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON "
+            "cuda_graph=ON(nodes=120,replays=6) text_evictions=0 heap_parks=0 streamed_blocks=0/50 "
+            "enc=1.00s dit=8.00s vae=0.50s total=9.50s peak_vram=18.00GiB"
+        )
+        p_pre = rg.parse_perf_lines(pre_moe)
+        self.assertEqual(p_pre["perf_parse_errors"], [])
+        rec_pre = p_pre["records"][0]
+        for k in (
+            "moe_res_cache", "moe_res_cache_layers", "moe_experts",
+            "moe_resident_slots", "moe_hit_pct", "moe_t2_gb", "moe_active_avg",
+        ):
+            self.assertNotIn(k, rec_pre)
+
+        # 2. Full MoE v2 line parses all 5 canonical keys cleanly.
+        moe_line = (
+            "[tela:perf] qkv_chunk=ON cuda_graph=OFF(dynamic_layout) text_evictions=0 heap_parks=0 "
+            "streamed_blocks=0/40 enc=1.20s dit=24.50s vae=2.10s total=27.80s peak_vram=22.50GiB "
+            "moe_res_cache=ON(layers=12/40,skips=5/20,saved_gb=2.50) "
+            "moe_experts=ON(vram=192/256,ram=48,disk=16,stage=4) "
+            "moe_hit_pct=89.6 moe_t2_gb=45.67 moe_active_avg=198.4"
+        )
+        p_moe = rg.parse_perf_lines(moe_line)
+        self.assertEqual(p_moe["perf_parse_errors"], [])
+        rec = p_moe["records"][0]
+        self.assertEqual(rec["moe_res_cache_layers"], "12/40")
+        self.assertEqual(rec["moe_res_cache_skips"], "5/20")
+        self.assertAlmostEqual(rec["moe_res_cache_saved_gb"], 2.50)
+        self.assertEqual(rec["moe_resident_slots"], 192)
+        self.assertEqual(rec["moe_total_experts"], 256)
+        self.assertEqual(rec["moe_ram_slots"], 48)
+        self.assertEqual(rec["moe_disk_slots"], 16)
+        self.assertEqual(rec["moe_stage_slots"], 4)
+        self.assertAlmostEqual(rec["moe_hit_pct"], 89.6)
+        self.assertAlmostEqual(rec["moe_t2_gb"], 45.67)
+        self.assertAlmostEqual(rec["moe_active_avg"], 198.4)
+        self.assertEqual(rg.evaluate_case_floors("magi2_cara_i2v_540p_w4a8_dmd2", rec), [])
+
+        # OFF tokens are accepted cleanly without numeric subfields.
+        p_off = rg.parse_perf_lines("[tela:perf] dit=1.0s total=1.0s moe_res_cache=OFF moe_experts=OFF")
+        self.assertEqual(p_off["perf_parse_errors"], [])
+        self.assertEqual(p_off["records"][0]["moe_res_cache"], "OFF")
+        self.assertEqual(p_off["records"][0]["moe_experts"], "OFF")
+
+        # 3. Malformed tokens (nan, inf, negative, div-by-zero 33/0, unclosed parens, >100%) rejected cleanly.
+        malformed_cases = [
+            "moe_hit_pct=nan",
+            "moe_hit_pct=inf",
+            "moe_hit_pct=-inf",
+            "moe_hit_pct=-5",
+            "moe_hit_pct=101.5",
+            "moe_t2_gb=nan",
+            "moe_t2_gb=inf",
+            "moe_t2_gb=-0.5",
+            "moe_active_avg=nan",
+            "moe_active_avg=-1.0",
+            "moe_res_cache=ON(layers=33/0,skips=1/2,saved_gb=1.0)",
+            "moe_res_cache=ON(layers=1/2,skips=1/0,saved_gb=1.0)",
+            "moe_res_cache=ON(layers=1/2,skips=1/2,saved_gb=nan)",
+            "moe_res_cache=ON(layers=1/2,skips=1/2,saved_gb=-1.0)",
+            "moe_res_cache=ON(layers=1/2,skips=1/2",
+            "moe_experts=ON(vram=33/0,ram=0,disk=0,stage=0)",
+            "moe_experts=ON(vram=10/20,ram=-1,disk=0,stage=0)",
+            "moe_experts=ON(vram=10/20,ram=0,disk=0",
+            "streamed_blocks=33/0",
+            "dit=nan",
+            "peak_vram=infGiB",
+        ]
+        for bad_tok in malformed_cases:
+            parsed = rg.parse_perf_lines(f"[tela:perf] total=5.0s {bad_tok}")
+            self.assertTrue(parsed["perf_parse_errors"], f"must reject {bad_tok}")
+            bad_rec = parsed["records"][0]
+            for v in bad_rec.values():
+                if isinstance(v, float):
+                    self.assertTrue(math.isfinite(v), f"stored non-finite float for {bad_tok}: {bad_rec}")
+            floors = rg.evaluate_case_floors("magi2_cara_i2v_540p_w4a8_dmd2", bad_rec)
+            self.assertTrue(any("malformed" in f for f in floors), f"must fail closed for {bad_tok}: {floors}")
+
+        # 4. Tight MAGI-2 warn allowlist permits dynamic_layout/streamed_blocks while dense H3 rejects them.
+        self.assertEqual(
+            rg.evaluate_case_floors(
+                "magi2_cara_i2v_540p_w4a8_dmd2",
+                {"perf_warns": ["cuda_graph=OFF(streamed_blocks); cuda_graph=OFF(dynamic_layout)"]},
+            ),
+            [],
+        )
+        self.assertTrue(
+            rg.evaluate_case_floors(
+                "h3_ref2va_int8_spark_off",
+                {"perf_warns": ["cuda_graph=OFF(dynamic_layout)"]},
+            )
+        )
+
+    def test_moe_audio_numeric_guards_and_backing_tier_ratchets(self) -> None:
+        meta_ram = {
+            "schema_version": 2,
+            "sm_arch": "sm_89",
+            "gpu_name": "RTX 4090",
+            "cuda_version": "12.8",
+            "os": "linux",
+            "backing": {"tier": "ram"},
+        }
+        meta_nvme = {**meta_ram, "backing": {"tier": "nvme_mmap"}}
+        meta_old_no_backing = {k: v for k, v in meta_ram.items() if k != "backing"}
+
+        def _base(case_fields: dict[str, object], *, meta: dict[str, object] = meta_ram, ver: int = 2) -> dict[str, object]:
+            return {
+                "schema_version": ver,
+                "metadata": meta,
+                "dry_run": False,
+                "cases": {"c_moe": {"status": "PASS", "dit_s": 10.0, **case_fields}},
+            }
+
+        def _cur(case_fields: dict[str, object]) -> dict[str, dict[str, object]]:
+            return {"c_moe": {"status": "PASS", "dit_s": 10.0, **case_fields}}
+
+        # 1. Backward compat: v1/v2 baseline without backing or MoE keys vs new candidate with both -> PASS.
+        for ver in (1, 2):
+            old_base = _base({"dit_s": 10.0}, meta=meta_old_no_backing, ver=ver)
+            new_cur = _cur({"dit_s": 10.2, "moe_hit_pct": 91.0, "moe_t2_gb": 12.0, "ssd_read_gb": 1.5})
+            fails, mismatch = rg.compare_against_baseline(new_cur, old_base, current_metadata=meta_ram)
+            self.assertFalse(mismatch)
+            self.assertEqual(fails, [])
+
+        # 2. Asymmetric MoE drop: baseline had MoE active, candidate drops moe_hit_pct or moe_t2_gb -> FAIL CLOSED.
+        base_moe = _base({"moe_hit_pct": 90.0, "moe_t2_gb": 10.0})
+        f_drop_hit, _ = rg.compare_against_baseline(_cur({"moe_t2_gb": 10.0}), base_moe, current_metadata=meta_ram)
+        self.assertTrue(any("dropped moe_hit_pct" in f for f in f_drop_hit), f_drop_hit)
+        f_drop_t2, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0}), base_moe, current_metadata=meta_ram)
+        self.assertTrue(any("dropped moe_t2_gb" in f for f in f_drop_t2), f_drop_t2)
+
+        # 3. Exact boundaries: moe_hit_pct (-2.0 PASS vs -2.01 FAIL).
+        f_ok, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 88.0, "moe_t2_gb": 10.0}), base_moe, current_metadata=meta_ram)
+        self.assertEqual(f_ok, [])
+        f_bad, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 87.99, "moe_t2_gb": 10.0}), base_moe, current_metadata=meta_ram)
+        self.assertTrue(any("moe_hit_pct" in f for f in f_bad), f_bad)
+
+        # 4. Exact boundaries: moe_t2_gb (1.05 PASS vs 1.0501 FAIL; 0.0->0.0 PASS vs 0.0->0.1 FAIL).
+        f_t2_ok, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0, "moe_t2_gb": 10.5}), base_moe, current_metadata=meta_ram)
+        self.assertEqual(f_t2_ok, [])
+        f_t2_bad, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0, "moe_t2_gb": 10.501}), base_moe, current_metadata=meta_ram)
+        self.assertTrue(any("moe_t2_gb" in f for f in f_t2_bad), f_t2_bad)
+
+        base_zero_t2 = _base({"moe_hit_pct": 100.0, "moe_t2_gb": 0.0})
+        f_z_ok, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 100.0, "moe_t2_gb": 0.0}), base_zero_t2, current_metadata=meta_ram)
+        self.assertEqual(f_z_ok, [])
+        f_z_bad, _ = rg.compare_against_baseline(_cur({"moe_hit_pct": 100.0, "moe_t2_gb": 0.1}), base_zero_t2, current_metadata=meta_ram)
+        self.assertTrue(any("moe_t2_gb" in f and "0.000 GB" in f for f in f_z_bad), f_z_bad)
+
+        # 5. Exact boundaries: audio_rms_dbfs (+-1.0 PASS vs +-1.01 FAIL).
+        base_rms = _base({"audio_rms_dbfs": -20.0})
+        for ok_rms in (-21.0, -20.0, -19.0):
+            f_rms, _ = rg.compare_against_baseline(_cur({"audio_rms_dbfs": ok_rms}), base_rms, current_metadata=meta_ram)
+            self.assertEqual(f_rms, [], f"rms={ok_rms} should pass: {f_rms}")
+        for bad_rms in (-21.01, -18.99):
+            f_rms, _ = rg.compare_against_baseline(_cur({"audio_rms_dbfs": bad_rms}), base_rms, current_metadata=meta_ram)
+            self.assertTrue(any("audio_rms_dbfs" in f for f in f_rms), f"rms={bad_rms} should fail: {f_rms}")
+
+        # 6. NaN / +Inf / -Inf / bool / None / negative fail closed on BOTH baseline and candidate sides.
+        bad_nonneg_vals: tuple[object, ...] = (float("nan"), float("inf"), float("-inf"), True, False, -1.0)
+        for metric in ("dit_s", "moe_hit_pct", "moe_t2_gb", "moe_active_avg", "ssd_read_gb"):
+            for bad_v in bad_nonneg_vals:
+                f_b, _ = rg.compare_against_baseline(_cur({metric: 1.0}), _base({metric: bad_v}), current_metadata=meta_ram)
+                self.assertTrue(any(metric in f for f in f_b), f"baseline {metric}={bad_v!r} must fail: {f_b}")
+                f_c, _ = rg.compare_against_baseline(_cur({metric: bad_v}), _base({metric: 1.0}), current_metadata=meta_ram)
+                self.assertTrue(any(metric in f for f in f_c), f"candidate {metric}={bad_v!r} must fail: {f_c}")
+        # None on candidate side when baseline measured a metric must fail closed.
+        for metric, bval in (("dit_s", 10.0), ("moe_hit_pct", 90.0), ("moe_t2_gb", 5.0), ("audio_rms_dbfs", -20.0)):
+            f_none, _ = rg.compare_against_baseline(_cur({metric: None}), _base({metric: bval}), current_metadata=meta_ram)
+            self.assertTrue(any(metric in f for f in f_none), f"candidate {metric}=None must fail: {f_none}")
+        # NaN/Inf/bool on audio_rms_dbfs fail closed on both sides (negative dBFS is valid).
+        for bad_rms_v in (float("nan"), float("inf"), float("-inf"), True, False):
+            f_rb, _ = rg.compare_against_baseline(_cur({"audio_rms_dbfs": -20.0}), _base({"audio_rms_dbfs": bad_rms_v}), current_metadata=meta_ram)
+            self.assertTrue(any("audio_rms_dbfs" in f for f in f_rb), f_rb)
+            f_rc, _ = rg.compare_against_baseline(_cur({"audio_rms_dbfs": bad_rms_v}), _base({"audio_rms_dbfs": -20.0}), current_metadata=meta_ram)
+            self.assertTrue(any("audio_rms_dbfs" in f for f in f_rc), f_rc)
+        # evaluate_case_floors direct check on NaN/Inf/bool/negative.
+        for bad_v in bad_nonneg_vals:
+            self.assertTrue(rg.evaluate_case_floors("c_moe", {"moe_hit_pct": bad_v}))
+            self.assertTrue(rg.evaluate_case_floors("c_moe", {"moe_t2_gb": bad_v}))
+
+        # 7. Backing-tier guard: fires ONLY when both have metadata.backing.tier; mismatch fails closed unless quality_only/allow_cross_arch.
+        f_bt, mm_bt = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0, "moe_t2_gb": 10.0}), base_moe, current_metadata=meta_nvme)
+        self.assertTrue(mm_bt)
+        self.assertTrue(any("backing.tier" in f for f in f_bt), f_bt)
+        f_bt_qo, mm_bt_qo = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0, "moe_t2_gb": 10.0}), base_moe, current_metadata=meta_nvme, quality_only=True)
+        self.assertFalse(mm_bt_qo)
+        self.assertEqual(f_bt_qo, [])
+        f_bt_ca, mm_bt_ca = rg.compare_against_baseline(_cur({"moe_hit_pct": 90.0, "moe_t2_gb": 10.0}), base_moe, current_metadata=meta_nvme, allow_cross_arch=True)
+        self.assertFalse(mm_bt_ca)
+        self.assertEqual(f_bt_ca, [])
+
+    def test_required_cc_skip_atomic_cleanup_allow_nan_and_silicon_exit2(self) -> None:
+        # 1. required_cc=120 skips cleanly on sm_86 and sm_89, runs on sm_120.
+        self.assertEqual(rg._parse_sm_arch_cc("sm_86"), 86)
+        self.assertEqual(rg._parse_sm_arch_cc("sm_89"), 89)
+        self.assertEqual(rg._parse_sm_arch_cc("sm_120"), 120)
+        self.assertEqual(rg._parse_sm_arch_cc("sm_120a"), 120)
+        self.assertIsNone(rg._parse_sm_arch_cc("unknown"))
+
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        spec_120 = {**rg.CASE_SPECS[0], "id": "blackwell_fp4_case", "required_cc": 120}
+        for cc in (86, 89):
+            runnable, skipped, errs = rg.validate_manifest_for_cases(
+                manifest, [spec_120], tier="release", allow_missing=False, check_exists=False, host_cc=cc
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual(runnable, [])
+            self.assertIn("blackwell_fp4_case", skipped)
+            self.assertIn(f"sm_{cc}", skipped["blackwell_fp4_case"])
+        runnable_120, skipped_120, errs_120 = rg.validate_manifest_for_cases(
+            manifest, [spec_120], tier="release", allow_missing=False, check_exists=False, host_cc=120
+        )
+        self.assertEqual(errs_120, [])
+        self.assertEqual(skipped_120, {})
+        self.assertEqual(len(runnable_120), 1)
+
+        # 2. _atomic_write_json enforces allow_nan=False and cleans .tmp.<pid> on os.replace failure.
+        nan_out = self.tmp / "nan_receipt.json"
+        with self.assertRaises(ValueError):
+            rg._atomic_write_json(nan_out, {"val": float("nan")})
+        self.assertFalse(nan_out.exists())
+        self.assertEqual(list(self.tmp.glob("nan_receipt.json.tmp.*")), [])
+
+        rep_out = self.tmp / "replace_fail.json"
+        with mock.patch.object(rg.os, "replace", side_effect=OSError("simulated replace failure")):
+            with self.assertRaises(OSError):
+                rg._atomic_write_json(rep_out, {"ok": True})
+        self.assertFalse(rep_out.exists())
+        self.assertEqual(list(self.tmp.glob("replace_fail.json.tmp.*")), [])
+
+        # 3. main() returns exit code 2 on silicon mismatch & backing.tier mismatch, writes canonical ledger path + INDEX.md.
+        mp_full = self._make_manifest(create_files=True)
+        fake_bin = self.tmp / "fake_tela"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        meta_4090 = {
+            "schema_version": 2, "git_sha": "deadbeef", "version": "0.6.5",
+            "sm_arch": "sm_89", "gpu_name": "RTX 4090", "cuda_version": "12.8", "os": "linux",
+            "timestamp_utc": "2027-01-02T00:00:00Z", "backing": {"tier": "ram"},
+        }
+        base_3090 = self.tmp / "base_3090.json"
+        base_3090.write_text(json.dumps({
+            "schema_version": 2,
+            "metadata": {**meta_4090, "sm_arch": "sm_86", "gpu_name": "RTX 3090"},
+            "dry_run": False,
+            "cases": {"A1_h3_ref2va_crush_int8": {"status": "PASS", "dit_s": 10.0}},
+        }), encoding="utf-8")
+        ledger_dir = self.tmp / "ledger_out"
+        with mock.patch.object(rg, "run_case", return_value={"id": "A1_h3_ref2va_crush_int8", "status": "PASS", "dit_s": 10.0}), mock.patch.object(
+            rg, "probe_gpu_metadata", return_value={"gpu_name": "RTX 4090", "sm_arch": "sm_89", "vram_total_mib": 24564, "driver_version": "570", "cuda_version": "12.8"}
+        ), mock.patch.object(rg, "collect_metadata", return_value=meta_4090):
+            rc_mm = rg.main([
+                "--manifest", str(mp_full), "--bin", str(fake_bin), "--tier", "quick",
+                "--case", "A1_h3_ref2va_crush_int8", "--compare-baseline", str(base_3090),
+                "--ledger-dir", str(ledger_dir),
+            ])
+        self.assertEqual(rc_mm, 2)
+        expected_receipt = ledger_dir / "v0.6.5_release_gate_sm_89_RTX_4090_deadbeef.json"
+        self.assertTrue(expected_receipt.is_file())
+        index_md = ledger_dir / "INDEX.md"
+        self.assertTrue(index_md.is_file())
+        self.assertIn("v0.6.5_release_gate_sm_89_RTX_4090_deadbeef.json", index_md.read_text(encoding="utf-8"))
+
+        # Backing tier mismatch on same silicon also returns exit code 2.
+        base_nvme = self.tmp / "base_nvme.json"
+        base_nvme.write_text(json.dumps({
+            "schema_version": 2,
+            "metadata": {**meta_4090, "backing": {"tier": "nvme_mmap"}},
+            "dry_run": False,
+            "cases": {"A1_h3_ref2va_crush_int8": {"status": "PASS", "dit_s": 10.0}},
+        }), encoding="utf-8")
+        with mock.patch.object(rg, "run_case", return_value={"id": "A1_h3_ref2va_crush_int8", "status": "PASS", "dit_s": 10.0}), mock.patch.object(
+            rg, "probe_gpu_metadata", return_value={"gpu_name": "RTX 4090", "sm_arch": "sm_89", "vram_total_mib": 24564, "driver_version": "570", "cuda_version": "12.8"}
+        ), mock.patch.object(rg, "collect_metadata", return_value=meta_4090):
+            rc_bt = rg.main([
+                "--manifest", str(mp_full), "--bin", str(fake_bin), "--tier", "quick",
+                "--case", "A1_h3_ref2va_crush_int8", "--compare-baseline", str(base_nvme),
+                "--ledger-dir", str(ledger_dir),
+            ])
+        self.assertEqual(rc_bt, 2)
+
+    def test_collect_backing_info_linux_cgroup_missing_proc_and_windows_fallback(self) -> None:
+        gib = 1024 ** 3
+        expected_keys = {
+            "tier", "fs_type", "mount_point", "model_size_gib",
+            "mem_available_gib", "cgroup_limit_gib", "effective_ram_gib", "reason",
+        }
+        mounts = "/dev/nvme0n1p1 / ext4 rw 0 0\n/dev/nvme1n1 /mnt/stash4t xfs rw 0 0\nserver:/models /mnt/nfs nfs4 ro 0 0\n"
+        mem_64g = f"MemTotal:       {64 * 1024 * 1024} kB\nMemAvailable:   {64 * 1024 * 1024} kB\n"
+
+        # 1. Linux RAM tier (10 GiB model <= 85% of 64 GiB).
+        info_ram = rg.collect_backing_info(
+            Path("/mnt/stash4t/models/h3.safetensors"),
+            mounts_text=mounts,
+            meminfo_text=mem_64g,
+            cgroup_max_text="max",
+            model_size_bytes=10 * gib,
+        )
+        self.assertEqual(set(info_ram.keys()), expected_keys)
+        self.assertEqual(info_ram["tier"], "ram")
+        self.assertEqual(info_ram["fs_type"], "xfs")
+        self.assertEqual(info_ram["mount_point"], "/mnt/stash4t")
+        self.assertIsNone(info_ram["cgroup_limit_gib"])
+        self.assertAlmostEqual(info_ram["model_size_gib"], 10.0)
+        self.assertAlmostEqual(info_ram["effective_ram_gib"], 64.0)
+
+        # 2. Linux nvme_mmap tier (200 GiB model > 85% of 64 GiB).
+        info_nvme = rg.collect_backing_info(
+            Path("/mnt/stash4t/models/magi2.index.json"),
+            mounts_text=mounts,
+            meminfo_text=mem_64g,
+            cgroup_max_text="max",
+            model_size_bytes=200 * gib,
+        )
+        self.assertEqual(info_nvme["tier"], "nvme_mmap")
+
+        # Sharded .index.json sums shard file sizes.
+        shard_dir = self.tmp / "sharded_model"
+        shard_dir.mkdir()
+        (shard_dir / "s1.safetensors").write_bytes(b"x" * 4096)
+        (shard_dir / "s2.safetensors").write_bytes(b"y" * 8192)
+        idx_file = shard_dir / "model.safetensors.index.json"
+        idx_file.write_text(json.dumps({"weight_map": {"a": "s1.safetensors", "b": "s2.safetensors"}}), encoding="utf-8")
+        self.assertEqual(rg._measure_model_bytes(idx_file), 12288)
+
+        # 3. Linux cgroup v2 cap overrides higher host MemAvailable.
+        cg_root = self.tmp / "fake_cgroup"
+        cg_leaf = cg_root / "user.slice" / "job"
+        cg_leaf.mkdir(parents=True)
+        (cg_leaf / "memory.max").write_text(str(16 * gib), encoding="utf-8")
+        (cg_leaf / "memory.current").write_text(str(4 * gib), encoding="utf-8")
+        (cg_leaf / "memory.stat").write_text(f"inactive_file {2 * gib}\nactive_file 0\n", encoding="utf-8")
+        proc_cg = self.tmp / "fake_proc_cgroup"
+        proc_cg.write_text("0::/user.slice/job\n", encoding="utf-8")
+        info_cg = rg.collect_backing_info(
+            Path("/mnt/stash4t/models/h3.safetensors"),
+            mounts_text=mounts,
+            meminfo_text=mem_64g,
+            proc_cgroup_path=proc_cg,
+            cgroup_root=cg_root,
+            model_size_bytes=13 * gib,
+        )
+        self.assertEqual(info_cg["tier"], "nvme_mmap")
+        self.assertAlmostEqual(info_cg["cgroup_limit_gib"], 16.0)
+        self.assertAlmostEqual(info_cg["effective_ram_gib"], 14.0)
+
+        # 4. Missing/unreadable /proc fallback (never crashes).
+        orig_read_text = Path.read_text
+
+        def _missing_proc(self_p: Path, *a: object, **kw: object) -> str:
+            if str(self_p).startswith("/proc/") or str(self_p).startswith("/sys/fs/cgroup"):
+                raise OSError("missing proc")
+            return orig_read_text(self_p, *a, **kw)  # type: ignore[arg-type]
+
+        with mock.patch.object(Path, "read_text", _missing_proc):
+            info_noproc = rg.collect_backing_info(Path("/does/not/exist"), model_size_bytes=10 * gib)
+        self.assertEqual(set(info_noproc.keys()), expected_keys)
+        self.assertEqual(info_noproc["tier"], "unknown")
+        self.assertEqual(info_noproc["fs_type"], "unknown")
+        self.assertIsNone(info_noproc["mem_available_gib"])
+        self.assertIsNone(info_noproc["cgroup_limit_gib"])
+        self.assertIsNone(info_noproc["effective_ram_gib"])
+
+        # 5. Windows (os.name == "nt") fallback via GlobalMemoryStatusEx with cgroup_limit_gib: None.
+        with mock.patch.object(rg.os, "name", "nt"), mock.patch.object(
+            rg, "_read_windows_memory_bytes", return_value=(64 * gib, 48 * gib)
+        ):
+            info_win_ram = rg.collect_backing_info(Path("C:\\models\\h3.safetensors"), model_size_bytes=16 * gib)
+            info_win_nvme = rg.collect_backing_info(Path("C:\\models\\magi2.safetensors"), model_size_bytes=45 * gib)
+        self.assertEqual(set(info_win_ram.keys()), expected_keys)
+        self.assertEqual(info_win_ram["tier"], "ram")
+        self.assertIsNone(info_win_ram["cgroup_limit_gib"])
+        self.assertAlmostEqual(info_win_ram["mem_available_gib"], 48.0)
+        self.assertAlmostEqual(info_win_ram["effective_ram_gib"], 48.0)
+        self.assertEqual(info_win_nvme["tier"], "nvme_mmap")
+        self.assertIsNone(info_win_nvme["cgroup_limit_gib"])
+
+    def test_ssd_read_gb_wait4_and_capture_moe_telemetry_env(self) -> None:
+        # 1. POSIX wait4 samples ru_inblock * 512 / 1e9 before reaping.
+        if os.name != "nt" and hasattr(os, "wait4"):
+            rc, out, err, ssd_gb = rg._run_command_with_rusage(
+                [sys.executable, "-c", "print('ok')"], timeout_s=10.0
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.strip(), "ok")
+            self.assertEqual(err, "")
+            self.assertIsNotNone(ssd_gb)
+            self.assertGreaterEqual(ssd_gb, 0.0)
+
+            fake_rusage = types.SimpleNamespace(ru_inblock=2000000)  # 2,000,000 * 512 / 1e9 = 1.024 GB
+            real_wait4 = os.wait4
+
+            def _fake_wait4(pid: int, options: int):
+                wpid, status, _ = real_wait4(pid, options)
+                return wpid, status, fake_rusage
+
+            with mock.patch.object(rg.os, "wait4", side_effect=_fake_wait4):
+                rc2, _, _, ssd_gb2 = rg._run_command_with_rusage(
+                    [sys.executable, "-c", "pass"], timeout_s=10.0
+                )
+            self.assertEqual(rc2, 0)
+            self.assertAlmostEqual(ssd_gb2, 1.024, places=6)
+
+        # 2. Windows fallback returns ssd_read_gb = None.
+        with mock.patch.object(rg.os, "name", "nt"), mock.patch.object(
+            rg.subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, stdout="hi", stderr="")
+        ):
+            rc_w, out_w, _, ssd_w = rg._run_command_with_rusage(["x"], timeout_s=10.0)
+        self.assertEqual((rc_w, out_w, ssd_w), (0, "hi", None))
+
+        # 3. --capture-moe-telemetry passes TELA_MOE_TELEMETRY_JSON=<ledger>/telemetry/<cid>.moe_telemetry.json.
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        by_id = {s["id"]: s for s in rg.CASE_SPECS}
+        spec = by_id["B1_h3_image_diner_16mp"]
+        ledger_dir = self.tmp / "cap_ledger"
+        captured_envs: list[dict[str, str] | None] = []
+
+        def _fake_exec(cmd: list[str], *, timeout_s: float, env: dict[str, str] | None = None):
+            captured_envs.append(env)
+            # Create expected output files so run_case reaches PASS.
+            for flag in ("-o", "--save-request"):
+                if flag in cmd:
+                    p = Path(cmd[cmd.index(flag) + 1])
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"stub")
+            return 0, "", "[tela:perf] dit=1.0s total=1.0s moe_hit_pct=92.5 moe_t2_gb=3.25\n", 0.512
+
+        with mock.patch.object(rg, "_run_command_with_rusage", side_effect=_fake_exec), mock.patch.object(
+            rg, "probe_competing_gpu_pids", return_value=[]
+        ):
+            res = rg.run_case(
+                spec, manifest, Path("/fake/tela"), self.tmp / "work_cap",
+                dry_run=False, capture_moe_telemetry=True, ledger_dir=ledger_dir,
+            )
+        expected_tel = ledger_dir / "telemetry" / "B1_h3_image_diner_16mp.moe_telemetry.json"
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["moe_telemetry_path"], str(expected_tel))
+        self.assertAlmostEqual(res["ssd_read_gb"], 0.512)
+        self.assertAlmostEqual(res["moe_hit_pct"], 92.5)
+        self.assertAlmostEqual(res["moe_t2_gb"], 3.25)
+        self.assertIsNotNone(captured_envs[0])
+        self.assertEqual(captured_envs[0]["TELA_MOE_TELEMETRY_JSON"], str(expected_tel))
 
 
 if __name__ == "__main__":
