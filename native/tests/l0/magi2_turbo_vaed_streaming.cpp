@@ -1,4 +1,5 @@
 #include "common/l0_harness.h"
+#include "l0/magi2_test_fixture.h"
 
 #include "core/admission.h"
 #include "core/arena.h"
@@ -11,8 +12,6 @@
 #include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -20,9 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,107 +29,13 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace wv = tela::wan_vae;
+using tela::test::TempDir;
 using tela::test::l0::DeviceArray;
 using tela::test::l0::GpuContext;
 using tela::test::l0::run_gpu;
+using tela::test::magi2::ledger_device_owned_bytes;
+using tela::test::magi2::write_mini_turbo_ckpt;
 using test_gpu::VramScope;
-
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* prefix) {
-    std::random_device rd;
-    const std::uint64_t tag = (std::uint64_t(rd()) << 32) ^ std::uint64_t(rd());
-    dir = fs::temp_directory_path() / (std::string(prefix) + "_" + std::to_string(tag));
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
-
-struct StoredF32 {
-  std::string name;
-  std::vector<std::int64_t> shape;
-  std::vector<float> vals;
-};
-
-std::size_t ledger_device_owned_bytes() {
-  std::size_t total = 0;
-  for (const auto& lim : tela::cuda::memory_ledger().snapshot().limits) {
-    if (lim.resource.kind == tela::admission::ResourceKind::device) total += lim.account.owned_bytes;
-  }
-  return total;
-}
-
-fs::path write_mini_turbo_ckpt(const fs::path& dir, int first_chunk, int step_size, std::uint64_t seed) {
-  std::mt19937_64 rng(seed);
-  std::normal_distribution<double> norm(0.0, 1.0);
-  constexpr int z_dim = wv::k_default_z_dim;
-  const std::array<int, 4> stage_out = {32, 16, 16, 16};
-  const std::array<bool, 4> stage_cin = {false, true, false, false};
-  const std::array<bool, 4> has_up = {true, true, true, false};
-  const std::array<bool, 4> has_t = {true, true, false, false};
-
-  std::vector<StoredF32> store;
-  auto push_conv = [&](const std::string& pfx, int co, int ci, int kt, int kh, int kw, bool is_3d, double sc) {
-    const std::size_t n = std::size_t(co) * ci * kt * kh * kw;
-    std::vector<float> w(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      w[i] = tela::bf16::to_f32(tela::bf16::from_f32(static_cast<float>(norm(rng) * sc)));
-    }
-    std::vector<float> b(static_cast<std::size_t>(co));
-    for (int i = 0; i < co; ++i) b[static_cast<std::size_t>(i)] = static_cast<float>(norm(rng) * 0.02);
-    const std::vector<std::int64_t> sh =
-        is_3d ? std::vector<std::int64_t>{co, ci, kt, kh, kw} : std::vector<std::int64_t>{co, ci, kh, kw};
-    store.push_back({pfx + ".weight", sh, std::move(w)});
-    store.push_back({pfx + ".bias", {co}, std::move(b)});
-  };
-  auto push_res = [&](const std::string& pfx, int ic, int oc) {
-    push_conv(pfx + ".conv1.conv", oc, ic, 3, 3, 3, true, 0.025);
-    push_conv(pfx + ".conv2.conv", oc, oc, 3, 3, 3, true, 0.015);
-    if (ic != oc) push_conv(pfx + ".conv_shortcut.conv", oc, ic, 1, 1, 1, true, 0.05);
-  };
-
-  push_conv("decoder.conv_in.conv", stage_out[0], z_dim, 3, 3, 3, true, 0.025);
-  push_res("decoder.mid_block.resnets.0", stage_out[0], stage_out[0]);
-  int prev_c = stage_out[0];
-  for (int s = 0; s < 4; ++s) {
-    const auto su = static_cast<std::size_t>(s);
-    const std::string sp = "decoder.up_blocks." + std::to_string(s) + ".";
-    const int oc = stage_out[su];
-    if (stage_cin[su]) push_res(sp + "conv_in", prev_c, oc);
-    if (has_up[su]) {
-      push_conv(sp + "upsamplers.0.resample.1", oc, oc, 1, 3, 3, false, 0.02);
-      if (has_t[su]) push_conv(sp + "upsamplers.0.time_conv.conv", oc * 2, oc, 3, 1, 1, true, 0.025);
-    }
-    push_res(sp + "resnets.0", oc, oc);
-    prev_c = oc;
-  }
-  push_conv("decoder.conv_out.conv", wv::k_patch_channels, prev_c, 3, 3, 3, true, 0.025);
-
-  std::vector<std::pair<std::string, tela::TensorView>> views;
-  views.reserve(store.size());
-  for (const StoredF32& t : store) {
-    views.push_back({t.name, tela::TensorView{tela::Dtype::f32, t.shape,
-                                              reinterpret_cast<const std::byte*>(t.vals.data()),
-                                              t.vals.size() * sizeof(float), 0}});
-  }
-  const fs::path ckpt_path = dir / "turbo_vaed.safetensors";
-  tela::write_safetensors(ckpt_path, views);
-  const nlohmann::json cfg_json = {
-      {"first_chunk_size", first_chunk},
-      {"step_size", step_size},
-      {"resnet_norm_eps", 1e-6},
-      {"decoder_causal", false},
-      {"use_unpatchify", true},
-  };
-  {
-    std::ofstream f(dir / "config.json");
-    f << cfg_json.dump(2);
-  }
-  return ckpt_path;
-}
 
 std::vector<float> make_latent(int z_dim, int lat_t, int lat_h, int lat_w) {
   std::vector<float> out(std::size_t(z_dim) * lat_t * lat_h * lat_w);

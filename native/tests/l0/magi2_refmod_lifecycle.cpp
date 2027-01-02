@@ -12,6 +12,8 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
+#include "kernels/common/seppia_caps.h"
+#include "l0/magi2_test_fixture.h"
 #include "models/common/refmod.h"
 #include "models/magi2/config.h"
 #include "models/magi2/options.h"
@@ -579,11 +581,29 @@ ParityStats check_parity(const std::vector<float>& got, const std::vector<float>
   return s;
 }
 
+std::size_t count_tmp_files(const fs::path& dir) {
+  std::size_t count = 0;
+  std::error_code ec;
+  for (const auto& entry : fs::recursive_directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = parse::utf8_from_path(entry.path().filename());
+    if (name.find(".tmp.") != std::string::npos) ++count;
+  }
+  return count;
+}
+
 }  // namespace
 
 int main() {
   return test_gpu::run("magi2_refmod_lifecycle", [] {
     CUDA_CHECK(cudaSetDevice(0));
+    const gpu::Facts facts = gpu::read(0);
+    if (!kernels::has_seppia_kernels(facts.cc)) {
+      const std::string err = check::error_of([&] { kernels::require_seppia_kernels(facts.cc, "magi2"); });
+      require(!err.empty(), "cc < 80 must fail closed via require_seppia_kernels");
+      std::printf("PASS magi2_refmod_lifecycle: sm_%d fail-closed (%s)\n", facts.cc, err.c_str());
+      return;
+    }
 
     bool found_magi2_hook = false;
     for (const engine::Family& f : engine::families()) {
@@ -758,6 +778,174 @@ int main() {
               "bare audio build_refmod resolves --models audio-vae and audio-latent-stats before validation");
       require(refmod::load(s_bare_aud.path, k_magi2_refmod_schema).size() == 1,
               "bare audio refmod loads cleanly");
+
+      require(engine::find_media_tool("ffmpeg").has_value(), "ffmpeg is required for video refmod build tests");
+      const int vid_frames = 5;
+      const int vid_w = 64;
+      const int vid_h = 64;
+      std::vector<std::uint8_t> clip_rgb(static_cast<std::size_t>(vid_frames) * vid_w * vid_h * 3u);
+      for (int f = 0; f < vid_frames; ++f) {
+        for (int y = 0; y < vid_h; ++y) {
+          for (int x = 0; x < vid_w; ++x) {
+            const std::size_t off =
+                ((static_cast<std::size_t>(f) * vid_h + static_cast<std::size_t>(y)) * vid_w + static_cast<std::size_t>(x)) * 3u;
+            clip_rgb[off + 0] = static_cast<std::uint8_t>((x * 3 + f * 35) & 0xFF);
+            clip_rgb[off + 1] = static_cast<std::uint8_t>((y * 3 + f * 20) & 0xFF);
+            clip_rgb[off + 2] = static_cast<std::uint8_t>(((x ^ y) * 2 + f * 40) & 0xFF);
+          }
+        }
+      }
+      const fs::path ref_vid_mp4 = scratch / "ref_vid.mp4";
+      {
+        tela_outputs clip_out{};
+        clip_out.frames = clip_rgb.data();
+        clip_out.frame_count = vid_frames;
+        clip_out.width = vid_w;
+        clip_out.height = vid_h;
+        engine::write_clip(clip_out, ref_vid_mp4, {}, 12.5);
+      }
+
+      const fs::path vid_bf16_path = scratch / "magi2_vid_bf16.safetensors";
+      engine::RefModBuild vid_req{};
+      vid_req.sources = {{engine::RefModKind::video, ref_vid_mp4, 0.0, 0}};
+      vid_req.output = parse::utf8_from_path(vid_bf16_path);
+      vid_req.name = "hero_motion";
+      vid_req.dtype = Dtype::bf16;
+      vid_req.retention = 0.75f;
+      vid_req.max_frames = 5;
+      vid_req.options = {
+          "family=magi2",
+          "device=0",
+          "video-vae=" + parse::utf8_from_path(wan_ckpt),
+          "text-encoder=" + parse::utf8_from_path(qwen_ckpt),
+      };
+      const engine::RefModSummary s_vid_bf16 = engine::build_refmod(vid_req);
+      require(s_vid_bf16.format_version == 4 && s_vid_bf16.item_count == 1 && s_vid_bf16.dtype == Dtype::bf16,
+              "video bf16 build_refmod summary mismatch");
+      {
+        const Safetensors st(vid_bf16_path);
+        require(st.has("latent") && st.at("latent").dtype == Dtype::bf16, "video bf16 refmod must store BF16 latent");
+        const auto items = refmod::load(vid_bf16_path, k_magi2_refmod_schema);
+        require(items.size() == 1u && items[0].kind == refmod::Kind::video && items[0].t >= 1 && items[0].h > 0 &&
+                    items[0].w > 0 && items[0].vision_rows > 0 && !items[0].vision_timestamps.empty() &&
+                    std::fabs(items[0].retention - 0.75f) < 1e-5f,
+                "video bf16 refmod round-trip mismatch");
+        for (float v : items[0].latent) require(std::isfinite(v), "video bf16 latent must be finite");
+        for (float v : items[0].vision_tokens) require(std::isfinite(v), "video bf16 vision_tokens must be finite");
+      }
+
+      const fs::path vid_f16_path = scratch / "magi2_vid_f16.safetensors";
+      vid_req.output = parse::utf8_from_path(vid_f16_path);
+      vid_req.dtype = Dtype::f16;
+      const engine::RefModSummary s_vid_f16 = engine::build_refmod(vid_req);
+      require(s_vid_f16.format_version == 4 && s_vid_f16.item_count == 1 && s_vid_f16.dtype == Dtype::f16,
+              "video f16 build_refmod summary mismatch");
+      {
+        const Safetensors st(vid_f16_path);
+        require(st.has("latent") && st.at("latent").dtype == Dtype::f16, "video f16 refmod must store F16 latent");
+        auto items = refmod::load(vid_f16_path, k_magi2_refmod_schema);
+        require(items.size() == 1u && items[0].kind == refmod::Kind::video, "video f16 refmod load mismatch");
+        items[0].frame_curve =
+            refmod::CurveSpec{refmod::CurveDirection::concept_at_ends, refmod::CurveShape::ease, 0.25f, true};
+        const fs::path curve_rt_path = scratch / "magi2_vid_curve_rt.safetensors";
+        refmod::save(curve_rt_path, items, k_magi2_refmod_schema, "curve_rt", Dtype::f16);
+        const auto rt = refmod::load(curve_rt_path, k_magi2_refmod_schema);
+        require(rt.size() == 1u && rt[0].frame_curve.active &&
+                    rt[0].frame_curve.direction == refmod::CurveDirection::concept_at_ends &&
+                    rt[0].frame_curve.shape == refmod::CurveShape::ease &&
+                    std::fabs(rt[0].frame_curve.value - 0.25f) < 1e-5f,
+                "frame_curve round-trip mismatch");
+      }
+
+      const fs::path v5_bundle_path = scratch / "magi2_multi_v5.safetensors";
+      engine::RefModBuild v5_req{};
+      v5_req.sources = {
+          {engine::RefModKind::image, img_png, 0.0, 0},
+          {engine::RefModKind::video, ref_vid_mp4, 0.0, 0},
+          {engine::RefModKind::audio, aud_wav, 0.0, 0},
+      };
+      v5_req.output = parse::utf8_from_path(v5_bundle_path);
+      v5_req.name = "hero_bundle";
+      v5_req.dtype = Dtype::bf16;
+      v5_req.retention = 0.6f;
+      v5_req.max_seconds = 0.5;
+      v5_req.max_frames = 5;
+      v5_req.options = {
+          "family=magi2",
+          "device=0",
+          "video-vae=" + parse::utf8_from_path(wan_ckpt),
+          "text-encoder=" + parse::utf8_from_path(qwen_ckpt),
+          "audio-vae=" + parse::utf8_from_path(ear_ckpt),
+          "audio-latent-stats=" + parse::utf8_from_path(ear_stats),
+      };
+      const engine::RefModSummary s_v5 = engine::build_refmod(v5_req);
+      require(s_v5.format_version == 5 && s_v5.item_count == 3 && s_v5.dtype == Dtype::bf16,
+              "multi-source v5 build_refmod summary mismatch");
+      {
+        const auto full_aud = refmod::load(aud_rm_path, k_magi2_refmod_schema);
+        const auto items = refmod::load(v5_bundle_path, k_magi2_refmod_schema);
+        require(items.size() == 3u && items[0].kind == refmod::Kind::image && items[1].kind == refmod::Kind::video &&
+                    items[2].kind == refmod::Kind::audio,
+                "multi-source v5 kinds mismatch");
+        require(items[2].t > 0 && items[2].t < full_aud[0].t,
+                "max_seconds=0.5 must truncate audio refmod length below full 2.2s audio");
+        for (const auto& item : items) {
+          require(std::fabs(item.retention - 0.6f) < 1e-5f, "v5 bundle item retention mismatch");
+        }
+      }
+
+      const fs::path corrupt_img = scratch / "corrupt_img.png";
+      const fs::path corrupt_aud = scratch / "corrupt_aud.wav";
+      const fs::path regular_parent = scratch / "not_a_dir";
+      const char garbage[] = "not_valid_media_bytes_1234567890";
+      write_file_bytes(corrupt_img, garbage, sizeof(garbage));
+      write_file_bytes(corrupt_aud, garbage, sizeof(garbage));
+      write_file_bytes(regular_parent, garbage, sizeof(garbage));
+
+      {
+        const std::size_t owned_unwind = tela::test::magi2::ledger_device_owned_bytes();
+        VramScope vram_unwind;
+
+        engine::RefModBuild mid_fail = v5_req;
+        mid_fail.sources = {
+            {engine::RefModKind::image, img_png, 0.0, 0},
+            {engine::RefModKind::audio, corrupt_aud, 0.0, 0},
+        };
+        mid_fail.output = parse::utf8_from_path(scratch / "mid_fail_v5.safetensors");
+        require(!check::error_of([&] { (void)engine::build_refmod(mid_fail); }).empty(),
+                "mid-build corrupt 2nd source in v5 bundle must throw");
+
+        engine::RefModBuild missing_src = img_req;
+        missing_src.mask.clear();
+        missing_src.sources = {{engine::RefModKind::image, scratch / "does_not_exist.png", 0.0, 0}};
+        missing_src.output = parse::utf8_from_path(scratch / "missing_src.safetensors");
+        require(!check::error_of([&] { (void)engine::build_refmod(missing_src); }).empty(),
+                "missing image source must throw");
+
+        engine::RefModBuild bad_img = missing_src;
+        bad_img.sources = {{engine::RefModKind::image, corrupt_img, 0.0, 0}};
+        bad_img.output = parse::utf8_from_path(scratch / "corrupt_img_out.safetensors");
+        require(!check::error_of([&] { (void)engine::build_refmod(bad_img); }).empty(),
+                "corrupt image source must throw");
+
+        engine::RefModBuild bad_aud = aud_req;
+        bad_aud.sources = {{engine::RefModKind::audio, corrupt_aud, 0.0, 0}};
+        bad_aud.output = parse::utf8_from_path(scratch / "corrupt_aud_out.safetensors");
+        require(!check::error_of([&] { (void)engine::build_refmod(bad_aud); }).empty(),
+                "corrupt audio source must throw");
+
+        engine::RefModBuild unwritable = aud_req;
+        unwritable.output = parse::utf8_from_path(regular_parent / "out.safetensors");
+        require(!check::error_of([&] { (void)engine::build_refmod(unwritable); }).empty(),
+                "file-as-parent-dir unwritable refmod output must throw");
+
+        require(count_tmp_files(scratch) == 0u, "failed build_refmod runs must leave 0 .tmp.* files");
+        vram_unwind.check_clean("build_refmod_failure_unwind");
+        require(tela::test::magi2::ledger_device_owned_bytes() == owned_unwind,
+                "failed build_refmod runs must return ledger device owned bytes to baseline");
+        cuda::memory_ledger().verify();
+        require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after failure unwind");
+      }
 
       vram.check_clean("build_refmod");
       cuda::memory_ledger().verify();

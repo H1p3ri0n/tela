@@ -1,8 +1,11 @@
 #pragma once
 
 #include "common/bf16_support.h"
+#include "core/admission.h"
+#include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/os.h"
 #include "core/ring.h"
 #include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
@@ -47,9 +50,22 @@ inline int run(const char* name, Fn&& fn) {
 
 struct VramScope {
   bool discrete = false;
-  std::size_t pins0 = 0, free0 = 0;
+  bool under_cuda_sanitizer = false;
+  std::size_t pins0 = 0, free0 = 0, owned0 = 0;
 
-  VramScope() : pins0(tela::Pinned::total_pinned_bytes()) {
+  static std::size_t ledger_device_owned_bytes() {
+    std::size_t total = 0;
+    for (const auto& lim : tela::cuda::memory_ledger().snapshot().limits) {
+      if (lim.resource.kind == tela::admission::ResourceKind::device) total += lim.account.owned_bytes;
+    }
+    return total;
+  }
+
+  VramScope()
+      : under_cuda_sanitizer(!tela::os::env_var("NV_SANITIZER_INJECTION_TRANSPORT_TYPE").empty() ||
+                             !tela::os::env_var("NV_SANITIZER_INJECTION_PORT_BASE").empty()),
+        pins0(tela::Pinned::total_pinned_bytes()),
+        owned0(ledger_device_owned_bytes()) {
     int dev = 0, integrated = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
@@ -60,7 +76,8 @@ struct VramScope {
 
   void check_clean(const char* label) const {
     check::require(tela::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
-    if (!discrete) return;
+    check::require(ledger_device_owned_bytes() == owned0, std::string(label) + ": ledger VRAM bytes leaked");
+    if (!discrete || under_cuda_sanitizer) return;
     std::size_t free_now = 0, total = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
     check::require(free_now + (std::size_t(4) << 20) >= free0, std::string(label) + ": VRAM leaked");

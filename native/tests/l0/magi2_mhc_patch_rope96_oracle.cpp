@@ -1084,6 +1084,308 @@ void test_mhc_fusion_oracle(const GpuContext& ctx) {
   std::printf("mhc_fusion_oracle (mhc_pre_rms_norm, mhc_post_add, CacheHint::l2): PASS (bit-exact sinkhorn/post_add, <=1 ULP pre_rms_norm)\n");
 }
 
+__nv_bfloat16 bf16_from_bits(std::uint16_t bits) noexcept {
+  __nv_bfloat16_raw raw{};
+  raw.x = bits;
+  return __nv_bfloat16(raw);
+}
+
+float f32_from_bits(std::uint32_t bits) noexcept {
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+void test_check_all_finite_oracle(const GpuContext& ctx) {
+  cudaStream_t stream = ctx.stream.get();
+  auto d_flag = DeviceArray<std::int32_t>::guarded(1, 4096);
+
+  auto run_bf16_flag = [&](const DeviceArray<__nv_bfloat16>& d_x, std::size_t elems, std::int32_t init_flag) {
+    d_flag.upload(std::vector<std::int32_t>{init_flag});
+    tela::magi2::ops::check_all_finite_bf16(d_x.get(), elems, d_flag.get(), stream);
+    ctx.sync();
+    d_flag.check_guards("check_finite_bf16.flag");
+    return d_flag.download()[0];
+  };
+
+  auto run_f32_flag = [&](const DeviceArray<float>& d_x, std::size_t elems, std::int32_t init_flag) {
+    d_flag.upload(std::vector<std::int32_t>{init_flag});
+    tela::magi2::ops::check_all_finite_f32(d_x.get(), elems, d_flag.get(), stream);
+    ctx.sync();
+    d_flag.check_guards("check_finite_f32.flag");
+    return d_flag.download()[0];
+  };
+
+  tela::magi2::ops::check_all_finite_bf16(nullptr, 0u, nullptr, stream);
+  tela::magi2::ops::check_all_finite_f32(nullptr, 0u, nullptr, stream);
+  ctx.sync();
+
+  const std::array<std::size_t, 6> sizes = {1u, 7u, 127u, 128u, 129u, 4097u};
+  const std::array<std::uint16_t, 5> bf16_poisons = {0x7FC0u, 0xFFC0u, 0x7F81u, 0x7F80u, 0xFF80u};
+  const std::array<std::uint32_t, 5> f32_poisons = {0x7FC00000u, 0xFFC00000u, 0x7F800001u, 0x7F800000u, 0xFF800000u};
+
+  for (std::size_t elems : sizes) {
+    std::vector<__nv_bfloat16> h_bf(elems);
+    std::vector<float> h_f32(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      const float v = static_cast<float>(static_cast<int>(i % 29u) - 14) * 0.25f;
+      h_bf[i] = tela::bf16::from_f32<__nv_bfloat16>(v);
+      h_f32[i] = v;
+    }
+    if (elems >= 1u) {
+      h_bf[0] = bf16_from_bits(0x0000u);
+      h_f32[0] = 0.0f;
+    }
+    if (elems >= 2u) {
+      h_bf[1] = bf16_from_bits(0x8000u);
+      h_f32[1] = -0.0f;
+    }
+    if (elems >= 3u) {
+      h_bf[2] = bf16_from_bits(0x0001u);
+      h_f32[2] = std::numeric_limits<float>::denorm_min();
+    }
+    if (elems >= 5u) {
+      h_bf[3] = bf16_from_bits(0x7F7Fu);
+      h_bf[4] = bf16_from_bits(0xFF7Fu);
+      h_f32[3] = std::numeric_limits<float>::max();
+      h_f32[4] = -std::numeric_limits<float>::max();
+    }
+
+    auto d_bf = DeviceArray<__nv_bfloat16>::guarded(elems, 4096);
+    auto d_f32 = DeviceArray<float>::guarded(elems, 4096);
+    d_bf.upload(h_bf);
+    d_f32.upload(h_f32);
+
+    TELA_TEST_EQ(run_bf16_flag(d_bf, elems, 0), 0);
+    TELA_TEST_EQ(run_bf16_flag(d_bf, elems, 1), 1);
+    TELA_TEST_EQ(run_f32_flag(d_f32, elems, 0), 0);
+    TELA_TEST_EQ(run_f32_flag(d_f32, elems, 1), 1);
+
+    const std::array<std::size_t, 3> idxs = {0u, elems / 2u, elems - 1u};
+    for (std::size_t p_i = 0; p_i < bf16_poisons.size(); ++p_i) {
+      const std::size_t pos = idxs[p_i % idxs.size()];
+      const __nv_bfloat16 saved_bf = h_bf[pos];
+      h_bf[pos] = bf16_from_bits(bf16_poisons[p_i]);
+      d_bf.upload(h_bf);
+      TELA_TEST_EQ(run_bf16_flag(d_bf, elems, 0), 1);
+      h_bf[pos] = saved_bf;
+
+      const float saved_f32 = h_f32[pos];
+      h_f32[pos] = f32_from_bits(f32_poisons[p_i]);
+      d_f32.upload(h_f32);
+      TELA_TEST_EQ(run_f32_flag(d_f32, elems, 0), 1);
+      h_f32[pos] = saved_f32;
+    }
+    d_bf.check_guards("check_finite_bf16.x");
+    d_f32.check_guards("check_finite_f32.x");
+  }
+
+  constexpr std::size_t k_grid_stride_elems = (std::size_t(4096) * 256u) + 17u;
+  {
+    std::vector<__nv_bfloat16> h_big_bf(k_grid_stride_elems, tela::bf16::from_f32<__nv_bfloat16>(1.25f));
+    auto d_big_bf = DeviceArray<__nv_bfloat16>::guarded(k_grid_stride_elems, 4096);
+    d_big_bf.upload(h_big_bf);
+    TELA_TEST_EQ(run_bf16_flag(d_big_bf, k_grid_stride_elems, 0), 0);
+    for (std::size_t pos : {std::size_t(4096) * 256u, k_grid_stride_elems - 1u}) {
+      const __nv_bfloat16 poison = bf16_from_bits(0x7FC0u);
+      CUDA_CHECK(cudaMemcpyAsync(d_big_bf.get() + pos, &poison, sizeof(poison), cudaMemcpyHostToDevice, stream));
+      TELA_TEST_EQ(run_bf16_flag(d_big_bf, k_grid_stride_elems, 0), 1);
+      const __nv_bfloat16 clean = tela::bf16::from_f32<__nv_bfloat16>(1.25f);
+      CUDA_CHECK(cudaMemcpyAsync(d_big_bf.get() + pos, &clean, sizeof(clean), cudaMemcpyHostToDevice, stream));
+    }
+    TELA_TEST_EQ(run_bf16_flag(d_big_bf, k_grid_stride_elems, 0), 0);
+    d_big_bf.check_guards("check_finite_bf16.big");
+
+    const __nv_bfloat16 inf_bf = bf16_from_bits(0x7F80u);
+    CUDA_CHECK(cudaMemcpyAsync(d_big_bf.get() + (k_grid_stride_elems - 1u), &inf_bf, sizeof(inf_bf),
+                               cudaMemcpyHostToDevice, stream));
+    ctx.sync();
+    verify_graph_capture_parity(
+        stream,
+        [&] { tela::magi2::ops::check_all_finite_bf16(d_big_bf.get(), k_grid_stride_elems, d_flag.get(), stream); },
+        d_flag, [&] { d_flag.zero(stream); });
+  }
+  {
+    std::vector<float> h_big_f32(k_grid_stride_elems, -2.5f);
+    auto d_big_f32 = DeviceArray<float>::guarded(k_grid_stride_elems, 4096);
+    d_big_f32.upload(h_big_f32);
+    TELA_TEST_EQ(run_f32_flag(d_big_f32, k_grid_stride_elems, 0), 0);
+    for (std::size_t pos : {std::size_t(4096) * 256u, k_grid_stride_elems - 1u}) {
+      const float poison = f32_from_bits(0x7F800000u);
+      CUDA_CHECK(cudaMemcpyAsync(d_big_f32.get() + pos, &poison, sizeof(poison), cudaMemcpyHostToDevice, stream));
+      TELA_TEST_EQ(run_f32_flag(d_big_f32, k_grid_stride_elems, 0), 1);
+      const float clean = -2.5f;
+      CUDA_CHECK(cudaMemcpyAsync(d_big_f32.get() + pos, &clean, sizeof(clean), cudaMemcpyHostToDevice, stream));
+    }
+    TELA_TEST_EQ(run_f32_flag(d_big_f32, k_grid_stride_elems, 0), 0);
+    d_big_f32.check_guards("check_finite_f32.big");
+
+    const float nan_f32 = f32_from_bits(0x7FC00000u);
+    CUDA_CHECK(cudaMemcpyAsync(d_big_f32.get() + (k_grid_stride_elems - 1u), &nan_f32, sizeof(nan_f32),
+                               cudaMemcpyHostToDevice, stream));
+    ctx.sync();
+    verify_graph_capture_parity(
+        stream,
+        [&] { tela::magi2::ops::check_all_finite_f32(d_big_f32.get(), k_grid_stride_elems, d_flag.get(), stream); },
+        d_flag, [&] { d_flag.zero(stream); });
+  }
+
+  auto d_one_bf = DeviceArray<__nv_bfloat16>::guarded(1, 4096);
+  auto d_one_f32 = DeviceArray<float>::guarded(1, 4096);
+  TELA_TEST_THROWS(tela::magi2::ops::check_all_finite_bf16(nullptr, 1u, d_flag.get(), stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::check_all_finite_bf16(d_one_bf.get(), 1u, nullptr, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::check_all_finite_f32(nullptr, 1u, d_flag.get(), stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::check_all_finite_f32(d_one_f32.get(), 1u, nullptr, stream), std::exception);
+  TELA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+  std::printf("check_all_finite_{bf16,f32}: PASS (sticky, poisons, grid-stride=%zu, graph parity)\n",
+              k_grid_stride_elems);
+}
+
+void test_ear_interleaved_to_planar_oracle(const GpuContext& ctx) {
+  TestRng rng(0xEA217001ULL);
+  cudaStream_t stream = ctx.stream.get();
+
+  tela::magi2::ops::ear_interleaved_to_planar_f32(nullptr, nullptr, 0, 2, stream);
+  ctx.sync();
+
+  const std::array<int, 5> channels_list = {1, 2, 7, 16, 64};
+  const std::array<int, 5> frames_list = {1, 3, 17, 257, 1025};
+  for (int channels : channels_list) {
+    for (int frames : frames_list) {
+      const std::size_t elems = std::size_t(frames) * std::size_t(channels);
+      std::vector<float> h_src(elems);
+      for (std::size_t i = 0; i < elems; ++i) h_src[i] = static_cast<float>(rng.normal());
+      std::vector<float> h_ref(elems);
+      for (int f = 0; f < frames; ++f) {
+        for (int c = 0; c < channels; ++c) {
+          h_ref[std::size_t(c) * std::size_t(frames) + std::size_t(f)] =
+              h_src[std::size_t(f) * std::size_t(channels) + std::size_t(c)];
+        }
+      }
+
+      auto d_src = DeviceArray<float>::guarded(elems, 4096);
+      auto d_dst = DeviceArray<float>::guarded(elems, 4096);
+      d_src.upload(h_src);
+      d_dst.poison_nan(stream);
+
+      tela::magi2::ops::ear_interleaved_to_planar_f32(d_src.get(), d_dst.get(), frames, channels, stream);
+      ctx.sync();
+      d_src.check_guards("ear_i2p.src");
+      d_dst.check_guards("ear_i2p.dst");
+      const auto got = d_dst.download();
+      TELA_TEST_EQ(std::memcmp(got.data(), h_ref.data(), elems * sizeof(float)), 0);
+
+      if (channels == 64 && frames == 257) {
+        verify_graph_capture_parity(
+            stream,
+            [&] { tela::magi2::ops::ear_interleaved_to_planar_f32(d_src.get(), d_dst.get(), frames, channels, stream); },
+            d_dst, [&] { d_dst.poison_nan(stream); });
+      }
+    }
+  }
+
+  auto d_buf = DeviceArray<float>::guarded(64u, 4096);
+  auto d_out = DeviceArray<float>::guarded(64u, 4096);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(nullptr, d_out.get(), 4, 2, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(d_buf.get(), nullptr, 4, 2, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(d_buf.get(), d_out.get(), -1, 2, stream),
+                   std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(d_buf.get(), d_out.get(), 4, 0, stream),
+                   std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(d_buf.get(), d_buf.get(), 4, 2, stream),
+                   std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::ear_interleaved_to_planar_f32(d_buf.get(), d_buf.get() + 4, 4, 2, stream),
+                   std::exception);
+  TELA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+  std::printf("ear_interleaved_to_planar_f32: PASS (bit-exact across 25 shapes, bounds/overlap, graph parity)\n");
+}
+
+void test_add_bias_f32_to_bf16_oracle(const GpuContext& ctx) {
+  TestRng rng(0xADDB1A50ULL);
+  cudaStream_t stream = ctx.stream.get();
+
+  tela::magi2::ops::add_bias_f32_to_bf16(nullptr, nullptr, nullptr, 0, 16, stream);
+  ctx.sync();
+
+  const std::array<int, 3> rows_list = {1, 3, 33};
+  const std::array<int, 5> cols_list = {1, 7, 64, 129, 1024};
+  for (int rows : rows_list) {
+    for (int cols : cols_list) {
+      const std::size_t elems = std::size_t(rows) * std::size_t(cols);
+      std::vector<float> h_src(elems);
+      std::vector<float> h_bias(static_cast<std::size_t>(cols));
+      for (auto& v : h_src) v = static_cast<float>(rng.uniform(-25.0, 25.0));
+      for (auto& v : h_bias) v = static_cast<float>(rng.uniform(-4.0, 4.0));
+
+      auto d_src = DeviceArray<float>::guarded(elems, 4096);
+      auto d_bias = DeviceArray<float>::guarded(static_cast<std::size_t>(cols), 4096);
+      auto d_dst = DeviceArray<__nv_bfloat16>::guarded(elems, 4096);
+      d_src.upload(h_src);
+      d_bias.upload(h_bias);
+
+      for (bool with_bias : {true, false}) {
+        std::vector<__nv_bfloat16> ref(elems);
+        for (int r = 0; r < rows; ++r) {
+          for (int c = 0; c < cols; ++c) {
+            const std::size_t idx = std::size_t(r) * std::size_t(cols) + std::size_t(c);
+            const float sum = h_src[idx] + (with_bias ? h_bias[static_cast<std::size_t>(c)] : 0.0f);
+            ref[idx] = tela::bf16::from_f32<__nv_bfloat16>(sum);
+          }
+        }
+        d_dst.poison_nan(stream);
+        tela::magi2::ops::add_bias_f32_to_bf16(d_src.get(), with_bias ? d_bias.get() : nullptr, d_dst.get(), rows, cols,
+                                               stream);
+        ctx.sync();
+        d_src.check_guards("add_bias.src");
+        d_dst.check_guards("add_bias.dst");
+        const auto got = d_dst.download();
+        TELA_TEST_CHECK(max_bf16_ulp_diff(got, ref) <= 1);
+
+        if (rows == 33 && cols == 129) {
+          verify_graph_capture_parity(
+              stream,
+              [&] {
+                tela::magi2::ops::add_bias_f32_to_bf16(d_src.get(), with_bias ? d_bias.get() : nullptr, d_dst.get(),
+                                                       rows, cols, stream);
+              },
+              d_dst, [&] { d_dst.poison_nan(stream); });
+        }
+      }
+    }
+  }
+
+  {
+    const std::vector<float> h_src = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        1.5f,
+    };
+    const std::vector<float> h_bias = {1.0f, -2.0f, 3.0f, std::numeric_limits<float>::quiet_NaN()};
+    auto d_src = DeviceArray<float>::guarded(4, 4096);
+    auto d_bias = DeviceArray<float>::guarded(4, 4096);
+    auto d_dst = DeviceArray<__nv_bfloat16>::guarded(4, 4096);
+    d_src.upload(h_src);
+    d_bias.upload(h_bias);
+    tela::magi2::ops::add_bias_f32_to_bf16(d_src.get(), d_bias.get(), d_dst.get(), 1, 4, stream);
+    ctx.sync();
+    const auto got = d_dst.download();
+    TELA_TEST_CHECK(std::isnan(tela::bf16::to_f32(got[0])));
+    TELA_TEST_CHECK(std::isinf(tela::bf16::to_f32(got[1])) && tela::bf16::to_f32(got[1]) > 0.0f);
+    TELA_TEST_CHECK(std::isinf(tela::bf16::to_f32(got[2])) && tela::bf16::to_f32(got[2]) < 0.0f);
+    TELA_TEST_CHECK(std::isnan(tela::bf16::to_f32(got[3])));
+  }
+
+  auto d_s = DeviceArray<float>::guarded(16, 4096);
+  auto d_d = DeviceArray<__nv_bfloat16>::guarded(16, 4096);
+  TELA_TEST_THROWS(tela::magi2::ops::add_bias_f32_to_bf16(nullptr, nullptr, d_d.get(), 2, 4, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::add_bias_f32_to_bf16(d_s.get(), nullptr, nullptr, 2, 4, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::add_bias_f32_to_bf16(d_s.get(), nullptr, d_d.get(), -1, 4, stream), std::exception);
+  TELA_TEST_THROWS(tela::magi2::ops::add_bias_f32_to_bf16(d_s.get(), nullptr, d_d.get(), 2, 0, stream), std::exception);
+  TELA_TEST_EQ(cudaGetLastError(), cudaSuccess);
+  std::printf("add_bias_f32_to_bf16: PASS (bias & null-bias <=1 ULP, NaN/Inf, bounds, graph parity)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1096,6 +1398,9 @@ int main() {
     test_rope96_oracle(ctx);
     test_time_patch_gate_permute_oracle(ctx);
     test_vec8_bf16_ops_parity(ctx);
+    test_check_all_finite_oracle(ctx);
+    test_ear_interleaved_to_planar_oracle(ctx);
+    test_add_bias_f32_to_bf16_oracle(ctx);
     vram.check_clean("magi2_mhc_patch_rope96_oracle");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
     tela::cuda::memory_ledger().verify();

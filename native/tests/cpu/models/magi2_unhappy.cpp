@@ -5,6 +5,7 @@
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
 #include "models/magi2/resume.h"
+#include "models/magi2/stitch.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -116,10 +117,15 @@ int test_request_and_options_matrix() {
   for (const char* b : bad_budgets) {
     require(!error_of([&] { (void)parse::budget_bytes("vram-budget", b); }).empty(),
             std::string("bad vram-budget must throw: ") + b);
-    ++cells;
+    require(!error_of([&] { (void)parse::budget_bytes("ram-budget", b); }).empty(),
+            std::string("bad ram-budget must throw: ") + b);
+    const std::string kv = std::string("ram-budget=") + b;
+    require(!error_of([&] { (void)parse_opts({kv.c_str()}); }).empty(),
+            std::string("engine::parse bad ram-budget must throw: ") + b);
+    cells += 3;
   }
 
-  const std::array<std::pair<const char*, const char*>, 36> bad_extra_pairs = {{
+  const std::array<std::pair<const char*, const char*>, 39> bad_extra_pairs = {{
       {"knots", "1.0"},
       {"knots", "0.5,0.8"},
       {"knots", "1.2,0.0"},
@@ -152,6 +158,9 @@ int test_request_and_options_matrix() {
       {"pins", "-1"},
       {"pins", "0,0"},
       {"denoise", "0"},
+      {"denoise", "-0.1"},
+      {"denoise", "nan"},
+      {"denoise", "inf"},
       {"denoise", "1.5"},
       {"window-blend", "bogus"},
       {"step-cache", "bogus"},
@@ -198,6 +207,28 @@ int test_request_and_options_matrix() {
     ex.dub_video = "clip.mp4";
     ex.audio_mode = AudioInputMode::none;
     require(!error_of([&] { validate_conditioning(ex, true, 48); }).empty(), "dub + audio none must throw");
+    ++cells;
+  }
+  {
+    const std::string err = error_of([&] {
+      const engine::Options opts = parse_opts({"dub=clip.mp4", "audio=forced.wav"});
+      (void)parse_extras(opts, 48, false);
+    });
+    require(!err.empty(), "dub + forced audio wav must throw ValidationError");
+    ++cells;
+  }
+  {
+    FamilyExtras ex{};
+    ex.dub_video = "clip.mp4";
+    ex.audio_mode = AudioInputMode::forced;
+    ex.audio_path = "forced.wav";
+    bool threw_validation = false;
+    try {
+      validate_conditioning(ex, true, 48);
+    } catch (const parse::ValidationError&) {
+      threw_validation = true;
+    }
+    require(threw_validation, "dub + forced audio path must throw parse::ValidationError");
     ++cells;
   }
   {
@@ -465,6 +496,53 @@ int test_resume_adversarial_matrix(const fs::path& root) {
   return cells;
 }
 
+int test_classify_output_matrix() {
+  int cells = 0;
+
+  const std::array<const char*, 7> videos = {
+      "out.mp4", "OUT.MP4", "clip.mov", "clip.webm", "clip.mkv", "clip.avi", "clip.v2.mp4",
+  };
+  for (const char* path : videos) {
+    require(decode::classify_output(path) == decode::OutputKind::video,
+            std::string("classify_output expected video for ") + path);
+    ++cells;
+  }
+
+  const std::array<const char*, 6> images = {
+      "frame.png", "FRAME.PNG", "shot.jpg", "shot.jpeg", "shot.webp", "shot.bmp",
+  };
+  for (const char* path : images) {
+    require(decode::classify_output(path) == decode::OutputKind::image,
+            std::string("classify_output expected image for ") + path);
+    ++cells;
+  }
+
+  const std::array<const char*, 2> latents = {
+      "lat.safetensors", "LAT.SAFETENSORS",
+  };
+  for (const char* path : latents) {
+    require(decode::classify_output(path) == decode::OutputKind::latent,
+            std::string("classify_output expected latent for ") + path);
+    ++cells;
+  }
+
+  const std::array<const char*, 6> bad_outputs = {
+      "", "no_extension", "some/dir/", "audio.wav", "notes.txt", "raw.bin",
+  };
+  for (const char* path : bad_outputs) {
+    bool threw_validation = false;
+    try {
+      (void)decode::classify_output(path);
+    } catch (const parse::ValidationError&) {
+      threw_validation = true;
+    }
+    require(threw_validation, std::string("classify_output must throw ValidationError for ") + path);
+    ++cells;
+  }
+
+  return cells;
+}
+
 }  // namespace
 
 int main() {
@@ -473,7 +551,9 @@ int main() {
     const int c_opt = test_request_and_options_matrix();
     const int c_prompt = test_prompt_and_oom_guard_matrix();
     const int c_resume = test_resume_adversarial_matrix(tmp.dir);
-    const int total = c_opt + c_prompt + c_resume;
-    std::printf("PASS magi2_unhappy: %d cells (options=%d prompt=%d resume=%d)\n", total, c_opt, c_prompt, c_resume);
+    const int c_classify = test_classify_output_matrix();
+    const int total = c_opt + c_prompt + c_resume + c_classify;
+    std::printf("PASS magi2_unhappy: %d cells (options=%d prompt=%d resume=%d classify=%d)\n", total, c_opt, c_prompt,
+                c_resume, c_classify);
   });
 }

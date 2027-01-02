@@ -1,7 +1,9 @@
 #pragma once
 
 #include "common/test_support.h"
+#include "core/admission.h"
 #include "core/bf16.h"
+#include "core/capacity_host.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -9,11 +11,16 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -485,6 +492,239 @@ inline fs::path build_mini_wan_vae_encoder(const fs::path& path, int z_dim, bool
   }
   write_safetensors(path, tv);
   return path;
+}
+
+inline std::size_t ledger_device_owned_bytes() {
+  std::size_t total = 0;
+  for (const auto& lim : cuda::memory_ledger().snapshot().limits) {
+    if (lim.resource.kind == admission::ResourceKind::device) total += lim.account.owned_bytes;
+  }
+  return total;
+}
+
+inline fs::path write_mini_turbo_ckpt(const fs::path& dir, int first_chunk = 7, int step_size = 7,
+                                      std::uint64_t seed = 0x57EA1001ULL) {
+  fs::create_directories(dir);
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  constexpr int z_dim = 48;
+  constexpr int patch_channels = 12;
+  const std::array<int, 4> stage_out = {32, 16, 16, 16};
+  const std::array<bool, 4> stage_cin = {false, true, false, false};
+  const std::array<bool, 4> has_up = {true, true, true, false};
+  const std::array<bool, 4> has_t = {true, true, false, false};
+
+  struct StoredF32 {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<StoredF32> store;
+  auto push_conv = [&](const std::string& pfx, int co, int ci, int kt, int kh, int kw, bool is_3d, double sc) {
+    const std::size_t n = std::size_t(co) * ci * kt * kh * kw;
+    std::vector<float> w(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      w[i] = bf16::to_f32(bf16::from_f32(static_cast<float>(norm(rng) * sc)));
+    }
+    std::vector<float> b(static_cast<std::size_t>(co));
+    for (int i = 0; i < co; ++i) b[static_cast<std::size_t>(i)] = static_cast<float>(norm(rng) * 0.02);
+    const std::vector<std::int64_t> sh =
+        is_3d ? std::vector<std::int64_t>{co, ci, kt, kh, kw} : std::vector<std::int64_t>{co, ci, kh, kw};
+    store.push_back({pfx + ".weight", sh, std::move(w)});
+    store.push_back({pfx + ".bias", {co}, std::move(b)});
+  };
+  auto push_res = [&](const std::string& pfx, int ic, int oc) {
+    push_conv(pfx + ".conv1.conv", oc, ic, 3, 3, 3, true, 0.025);
+    push_conv(pfx + ".conv2.conv", oc, oc, 3, 3, 3, true, 0.015);
+    if (ic != oc) push_conv(pfx + ".conv_shortcut.conv", oc, ic, 1, 1, 1, true, 0.05);
+  };
+
+  push_conv("decoder.conv_in.conv", stage_out[0], z_dim, 3, 3, 3, true, 0.025);
+  push_res("decoder.mid_block.resnets.0", stage_out[0], stage_out[0]);
+  int prev_c = stage_out[0];
+  for (int s = 0; s < 4; ++s) {
+    const auto su = static_cast<std::size_t>(s);
+    const std::string sp = "decoder.up_blocks." + std::to_string(s) + ".";
+    const int oc = stage_out[su];
+    if (stage_cin[su]) push_res(sp + "conv_in", prev_c, oc);
+    if (has_up[su]) {
+      push_conv(sp + "upsamplers.0.resample.1", oc, oc, 1, 3, 3, false, 0.02);
+      if (has_t[su]) push_conv(sp + "upsamplers.0.time_conv.conv", oc * 2, oc, 3, 1, 1, true, 0.025);
+    }
+    push_res(sp + "resnets.0", oc, oc);
+    prev_c = oc;
+  }
+  push_conv("decoder.conv_out.conv", patch_channels, prev_c, 3, 3, 3, true, 0.025);
+
+  std::vector<std::pair<std::string, TensorView>> views;
+  views.reserve(store.size());
+  for (const StoredF32& t : store) {
+    views.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                        t.vals.size() * sizeof(float), 0}});
+  }
+  const fs::path ckpt_path = dir / "turbo_vaed.safetensors";
+  write_safetensors(ckpt_path, views);
+  const nlohmann::json cfg_json = {
+      {"first_chunk_size", first_chunk},
+      {"step_size", step_size},
+      {"resnet_norm_eps", 1e-6},
+      {"decoder_causal", false},
+      {"use_unpatchify", true},
+  };
+  const std::string cfg_text = cfg_json.dump(2) + "\n";
+  write_file_bytes(dir / "config.json", cfg_text.data(), cfg_text.size());
+  return ckpt_path;
+}
+
+inline std::pair<fs::path, fs::path> build_mini_audio_vae_and_stats(const fs::path& dir, bool include_encoder = true,
+                                                                    bool include_decoder = true,
+                                                                    std::uint64_t seed_base = 800) {
+  fs::create_directories(dir);
+  constexpr int dim = 64;
+  constexpr int ff_dim = 128;
+  constexpr std::array<int, 6> widths = {4, 4, 8, 8, 16, 16};
+  constexpr std::array<int, 5> enc_strides = {2, 4, 4, 4, 8};
+  constexpr std::array<int, 5> dec_strides = {8, 4, 4, 4, 2};
+
+  struct StoredF32 {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<StoredF32> store;
+  std::uint64_t seq = seed_base;
+  auto push_f = [&](const std::string& name, std::vector<std::int64_t> shape, float scale, float offset) {
+    const std::uint64_t s = seq++;
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i) v[i] = offset + det_val(s, i, scale);
+    store.push_back(StoredF32{name, std::move(shape), std::move(v)});
+  };
+  auto push_snake = [&](const std::string& pfx, int c) {
+    push_f(pfx + ".alpha", {c}, 0.05f, 0.0f);
+    push_f(pfx + ".beta", {c}, 0.05f, 0.0f);
+  };
+  auto push_wn = [&](const std::string& pfx, int co, int ci, int k, bool with_bias = true) {
+    push_f(pfx + ".weight_g", {co, 1, 1}, 0.02f, 0.15f);
+    push_f(pfx + ".weight_v", {co, ci, k}, 0.08f, 0.0f);
+    if (with_bias) push_f(pfx + ".bias", {co}, 0.01f, 0.0f);
+  };
+
+  if (include_encoder) {
+    push_wn("encoder.layers.0", widths[0], 2, 7);
+    for (int b = 0; b < 5; ++b) {
+      const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int ci = widths[static_cast<std::size_t>(b)];
+      const int co = widths[static_cast<std::size_t>(b + 1)];
+      const int st = enc_strides[static_cast<std::size_t>(b)];
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(u) + ".layers.";
+        push_snake(up + "0", ci);
+        push_wn(up + "1", ci, ci, 7);
+        push_snake(up + "2", ci);
+        push_wn(up + "3", ci, ci, 1);
+      }
+      push_snake(bp + "3", ci);
+      push_wn(bp + "4", co, ci, 2 * st);
+    }
+    push_snake("encoder.layers.6", widths[5]);
+    push_wn("encoder.layers.7", 2 * dim, widths[5], 3);
+  }
+
+  if (include_decoder) {
+    push_f("transformers.layers.0.pre_norm.gamma", {dim}, 0.05f, 1.0f);
+    push_f("transformers.layers.0.pre_norm.beta", {dim}, 0.01f, 0.0f);
+    push_f("transformers.layers.0.self_attn.to_qkv.weight", {3 * dim, dim}, 0.05f, 0.0f);
+    push_f("transformers.layers.0.self_attn.to_out.weight", {dim, dim}, 0.05f, 0.0f);
+    push_f("transformers.layers.0.ff_norm.gamma", {dim}, 0.05f, 1.0f);
+    push_f("transformers.layers.0.ff_norm.beta", {dim}, 0.01f, 0.0f);
+    push_f("transformers.layers.0.ff.ff.0.proj.weight", {2 * ff_dim, dim}, 0.05f, 0.0f);
+    push_f("transformers.layers.0.ff.ff.0.proj.bias", {2 * ff_dim}, 0.01f, 0.0f);
+    push_f("transformers.layers.0.ff.ff.2.weight", {dim, ff_dim}, 0.05f, 0.0f);
+    push_f("transformers.layers.0.ff.ff.2.bias", {dim}, 0.01f, 0.0f);
+
+    push_wn("decoder.layers.0", widths[5], dim, 7);
+    for (int b = 0; b < 5; ++b) {
+      const std::string bp = "decoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int ic = widths[static_cast<std::size_t>(5 - b)];
+      const int oc = widths[static_cast<std::size_t>(4 - b)];
+      const int st_val = dec_strides[static_cast<std::size_t>(b)];
+      push_snake(bp + "0", ic);
+      push_f(bp + "1.weight_g", {ic, 1, 1}, 0.02f, 0.2f);
+      push_f(bp + "1.weight_v", {ic, oc, 2 * st_val}, 0.08f, 0.0f);
+      push_f(bp + "1.bias", {oc}, 0.01f, 0.0f);
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(2 + u) + ".layers.";
+        push_snake(up + "0", oc);
+        push_wn(up + "1", oc, oc, 7);
+        push_wn(up + "3", oc, oc, 1);
+      }
+    }
+    push_snake("decoder.layers.6", widths[0]);
+    push_wn("decoder.layers.7", 2, widths[0], 7, false);
+  }
+
+  const fs::path wpath = dir / "ear_vae.safetensors";
+  std::vector<std::pair<std::string, TensorView>> tv;
+  tv.reserve(store.size());
+  for (const StoredF32& t : store) {
+    tv.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                     t.vals.size() * sizeof(float)}});
+  }
+  write_safetensors(wpath, tv);
+
+  const fs::path spath = dir / "audio_latent_stats.safetensors";
+  const std::vector<float> mean(dim, 0.0f);
+  const std::vector<float> std_v(dim, 1.0f);
+  const std::vector<std::pair<std::string, TensorView>> stv = {
+      {"mean", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(mean.data()),
+                          mean.size() * sizeof(float)}},
+      {"std", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(std_v.data()),
+                         std_v.size() * sizeof(float)}},
+  };
+  write_safetensors(spath, stv);
+  return {wpath, spath};
+}
+
+inline void write_wav_pcm_s16(const fs::path& path, std::span<const float> interleaved, int channels, int sample_rate) {
+  const std::uint32_t num_samples = static_cast<std::uint32_t>(interleaved.size());
+  const std::uint32_t data_bytes = num_samples * 2u;
+  const std::uint32_t riff_size = 36u + data_bytes;
+  const std::uint16_t ch = static_cast<std::uint16_t>(channels);
+  const std::uint16_t bits_per_sample = 16u;
+  const std::uint32_t byte_rate = static_cast<std::uint32_t>(sample_rate) * ch * (bits_per_sample / 8u);
+  const std::uint16_t block_align = static_cast<std::uint16_t>(ch * (bits_per_sample / 8u));
+
+  std::vector<std::uint8_t> buf(44u + data_bytes);
+  auto put_u16 = [&](std::size_t off, std::uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+  auto put_u32 = [&](std::size_t off, std::uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+  std::memcpy(buf.data() + 0, "RIFF", 4);
+  put_u32(4, riff_size);
+  std::memcpy(buf.data() + 8, "WAVEfmt ", 8);
+  put_u32(16, 16u);
+  put_u16(20, 1u);
+  put_u16(22, ch);
+  put_u32(24, static_cast<std::uint32_t>(sample_rate));
+  put_u32(28, byte_rate);
+  put_u16(32, block_align);
+  put_u16(34, bits_per_sample);
+  std::memcpy(buf.data() + 36, "data", 4);
+  put_u32(40, data_bytes);
+  for (std::size_t i = 0; i < interleaved.size(); ++i) {
+    const float clamped = std::clamp(interleaved[i], -1.0f, 1.0f);
+    const auto s16 = static_cast<std::int16_t>(std::lrint(static_cast<double>(clamped) * 32767.0));
+    std::memcpy(buf.data() + 44u + i * 2u, &s16, 2);
+  }
+  write_file_bytes(path, buf.data(), buf.size());
+}
+
+inline void write_wav_stereo_s16(const fs::path& path, std::span<const float> stereo_interleaved, int sample_rate) {
+  write_wav_pcm_s16(path, stereo_interleaved, 2, sample_rate);
+}
+
+inline void write_wav_mono_s16(const fs::path& path, std::span<const float> mono, int sample_rate) {
+  write_wav_pcm_s16(path, mono, 1, sample_rate);
 }
 
 }  // namespace tela::test::magi2

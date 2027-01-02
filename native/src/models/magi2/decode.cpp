@@ -194,20 +194,6 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
   return interleaved;
 }
 
-OutputKind classify_output(const fs::path& output) {
-  const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
-  switch (engine::classify_media_extension(ext)) {
-    case engine::MediaKind::latent: return OutputKind::latent;
-    case engine::MediaKind::image: return OutputKind::image;
-    case engine::MediaKind::video: return OutputKind::video;
-    case engine::MediaKind::unknown: break;
-  }
-  throw parse::ValidationError(
-      "magi2 decode: unsupported output extension '" + ext +
-          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp/.bmp, or .safetensors)",
-      "output");
-}
-
 namespace {
 
 int probe_video_channels(const fs::path& turbo_vae_path) {

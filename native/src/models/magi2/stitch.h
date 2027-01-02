@@ -1,9 +1,19 @@
 #pragma once
 
+#include <cstdint>
+#include <filesystem>
 #include <span>
 #include <vector>
 
 namespace tela::models::magi2 {
+
+namespace decode {
+
+enum class OutputKind : std::uint8_t { latent, image, video };
+
+OutputKind classify_output(const std::filesystem::path& output);
+
+}  // namespace decode
 
 inline constexpr int k_max_stitch_segments = 256;
 

@@ -2,6 +2,7 @@
 
 #include "core/checked.h"
 #include "core/parse.h"
+#include "engine/media.h"
 #include "models/common/window.h"
 #include "models/magi2/options.h"
 
@@ -218,5 +219,23 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
   }
   return StitchedLatents{std::move(out), std::move(ov_v)};
 }
+
+namespace decode {
+
+OutputKind classify_output(const std::filesystem::path& output) {
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
+  switch (engine::classify_media_extension(ext)) {
+    case engine::MediaKind::latent: return OutputKind::latent;
+    case engine::MediaKind::image: return OutputKind::image;
+    case engine::MediaKind::video: return OutputKind::video;
+    case engine::MediaKind::unknown: break;
+  }
+  throw parse::ValidationError(
+      "magi2 decode: unsupported output extension '" + ext +
+          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp/.bmp, or .safetensors)",
+      "output");
+}
+
+}  // namespace decode
 
 }  // namespace tela::models::magi2
