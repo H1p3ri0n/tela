@@ -83,9 +83,12 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
     const float sigma_v = std::max(eval.sigma, 1e-6f);
     audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
   }
-  const float video_aug = request.prefix_noise_aug > 0.f
-                              ? pinned_video_timestep(request.prefix_noise_aug, eval.sigma, k_visual_pin)
-                              : request.visual_aug;
+  float video_aug = request.visual_aug;
+  if (request.carry_sigma > 0.f) {
+    video_aug = request.mask_video.empty() ? 1.0f : request.visual_aug;
+  } else if (request.prefix_noise_aug > 0.f) {
+    video_aug = pinned_video_timestep(request.prefix_noise_aug, eval.sigma, k_visual_pin);
+  }
   const steps::MaskPool pool = (latents.mask != nullptr && latents.video_floats > 0)
                                    ? steps::MaskPool{request.video_h, request.video_w, model::patch}
                                    : steps::MaskPool{};
@@ -768,7 +771,7 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   s.floats = s.video_floats + s.audio_floats;
   s.cond_video = request.cond_video.size();
   s.cond_audio = request.cond_audio.size();
-  s.has_mask = !request.mask_audio.empty() || !request.mask_video.empty();
+  s.has_mask = !request.mask_audio.empty() || !request.mask_video.empty() || !request.carry_video.empty();
   s.has_step_noise = noise_count(request.sampler, request.sigmas) > 0;
   s.has_dyn_layout = request.layout_no_kf.rows > 0;
   s.hist = std::max(history_count(request.sampler), stage_count(request.sampler) - 1);
@@ -1568,7 +1571,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 }
 
 bool has_heterogeneous_va_mask(const Request& request) noexcept {
-  if (request.diff_diffusion || request.force_row_mod || request.force_video_head_t || request.force_audio_head_t)
+  if (request.diff_diffusion || request.force_row_mod || request.force_video_head_t || request.force_audio_head_t ||
+      !request.carry_video.empty())
     return true;
   auto is_partial = [](const std::vector<float>& m) {
     if (m.empty()) return false;

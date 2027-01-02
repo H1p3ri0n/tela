@@ -266,6 +266,7 @@ void test_render_compat_matrix() {
   using RT = engine::RefTokensMode;
   using S = model::Sampler;
   using WBM = engine::WindowBlendMode;
+  static constexpr std::array<float, 11> k_sigmas10{1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f, 0.1f, 0.0f};
   struct Case {
     const char* name;
     const engine::Geometry* g;
@@ -309,19 +310,19 @@ void test_render_compat_matrix() {
       {"multi-video + pcrg", &g_mv, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
       {"prompt-only guide + pcrg", &g_prompt_only, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
       {"windowed + prompt-only guide + codec ok", &g_prompt_only, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::generate}, ""},
-      {"windowed + prompt-only guide + auto er_sde ok", &g_prompt_only, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::auto_}, .steps = 10}, ""},
+      {"windowed + prompt-only guide + auto er_sde ok", &g_prompt_only, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::auto_}, .sigmas = k_sigmas10}, ""},
       {"multi-video + ref-mask", &g_mv, &single, {.has_ref_mask = true, .audio_mode = AM::generate}, "--ref-mask"},
-      {"windowed avg + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
-      {"windowed avg + dpmpp_2m", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
-      {"windowed avg + dpmpp_2m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
-      {"windowed avg + dpmpp_3m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_3m_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
-      {"windowed avg + res_multistep", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_multistep, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
-      {"windowed warmup + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, "blended windowing"},
-      {"windowed pin + er_sde ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::pin}, .steps = 10}, ""},
-      {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .steps = 10}, ""},
-      {"windowed avg + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::average}, .steps = 10}, ""},
-      {"windowed warmup + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, ""},
-      {"windowed pin + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::pin}, .steps = 10}, ""},
+      {"windowed avg + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed avg + dpmpp_2m", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed avg + dpmpp_2m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m_sde, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed avg + dpmpp_3m_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_3m_sde, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed avg + res_multistep", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_multistep, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed warmup + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::warmup, 4, 0}, .sigmas = k_sigmas10}, "blended windowing"},
+      {"windowed pin + er_sde ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::pin}, .sigmas = k_sigmas10}, ""},
+      {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, ""},
+      {"windowed avg + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::average}, .sigmas = k_sigmas10}, ""},
+      {"windowed warmup + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::warmup, 4, 0}, .sigmas = k_sigmas10}, ""},
+      {"windowed pin + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::pin}, .sigmas = k_sigmas10}, ""},
       {"multi-audio N=3 forced rejected", &g_ma3, &single, {.audio_mode = AM::forced}, "3 audio refs"},
       {"multi-audio N=3 windowed generate ok", &g_ma3, &win, {.audio_mode = AM::generate}, ""},
       {"audio-window + generate rejected", &g_guide_aud, &single, {.audio_mode = AM::generate, .audio_window = AW{300, 800}}, "forced audio"},

@@ -254,7 +254,9 @@ int main() {
 
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {
-        if (name == "mask_video" || name == "mask_audio" || name == "guidance" || name == "guidance_slg_mask") continue;
+        if (name == "mask_video" || name == "mask_audio" || name == "guidance" || name == "guidance_slg_mask" ||
+            name == "seed")
+          continue;
         write_variant(original, written_file, name);
         const std::string message = error_after_path(written_file).substr(written_file.string().size());
         check::require(message.find(name) != std::string::npos,

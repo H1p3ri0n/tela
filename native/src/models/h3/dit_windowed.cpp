@@ -111,20 +111,14 @@ void fill_window_masks(const Request& base, const ContextWindow& win, bool with_
   if (!base.mask_video.empty() && base.mask_video.size() >= base_vf && base_vf > 0) {
     r.mask_video.assign(vf, 1.f);
     copy_video(base.mask_video.data(), base.video_t, win.video_begin, r.mask_video.data(), r.video_t, 0, r.video_t, hw);
-    if (has_v_pin) {
-      for (int c = 0; c < latent_channels; ++c)
-        std::fill_n(r.mask_video.data() + (std::size_t(c) * r.video_t + pv.begin) * hw, std::size_t(pv.len()) * hw, 0.f);
-    }
-  } else if (has_v_pin) {
-    r.mask_video.assign(vf, 1.f);
-    for (int c = 0; c < latent_channels; ++c)
-      std::fill_n(r.mask_video.data() + (std::size_t(c) * r.video_t + pv.begin) * hw, std::size_t(pv.len()) * hw, 0.f);
   } else if (!base.mask_video.empty()) {
     r.mask_video.assign(vf, 1.f);
   }
+  r.carry_video = has_v_pin ? pv : PinSpan{};
 }
 
-Request build_window_request(const Request& base, const ContextWindow& win, bool with_pins, bool full_buffers) {
+Request build_window_request(const Request& base, const ContextWindow& win, bool with_pins, bool full_buffers,
+                             int seq_steps) {
   Request r;
   r.layout = win.layout;
   r.text = win.text.empty() ? base.text : win.text;
@@ -133,6 +127,8 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   r.visual_aug = base.visual_aug;
   r.audio_aug = base.audio_aug;
   r.prefix_noise_aug = base.prefix_noise_aug;
+  r.carry_sigma = (with_pins && seq_steps > 0) ? window::carry_sigma(base.sigmas, seq_steps) : 0.f;
+  r.seed = base.seed;
   r.video_t = win.video_len;
   r.video_h = base.video_h;
   r.video_w = base.video_w;
@@ -218,6 +214,7 @@ struct SeqStaging {
   std::array<float*, 2> step_na{};
   std::array<gpu::Event, 2> step_ev{gpu::Event::create(), gpu::Event::create()};
   std::array<bool, 2> step_busy{false, false};
+  gpu::Event mask_ev = gpu::Event::create();
 
   SeqStaging(std::size_t v_f, std::size_t a_f, bool has_mask, bool has_clean_v, bool has_clean_a,
              std::size_t tail_v, std::size_t tail_a, bool need_step_noise) {
@@ -266,6 +263,7 @@ struct WinSlots {
 
 struct WindowContext {
   int steps = 0, seq_steps = 0, eval_count = 0, seq_evals = 0, win_t = 0, win_audio_t = 0, hw = 0;
+  float carry_sigma = 0.f;
   std::vector<EvalPoint> evals;
   std::size_t win_v_floats = 0, win_a_floats = 0, win_floats = 0;
   std::size_t total_v_floats = 0, total_a_floats = 0;
@@ -367,7 +365,7 @@ void build_window_modulations(const Buffers& b, const Request& base, std::span<c
     if (b.video_head_t) ctx.win_video_head_t[wi].assign(std::size_t(ctx.eval_count) * b.video_head_stride, 0);
     if (b.audio_head_t) ctx.win_audio_head_t[wi].assign(std::size_t(ctx.eval_count) * b.audio_head_stride, 0);
     const Request unpinned = (ctx.seq_steps > 0 && ctx.seq_steps < ctx.steps)
-                                 ? build_window_request(base, windows[wi], false, false)
+                                 ? build_window_request(base, windows[wi], false, false, 0)
                                  : Request{};
     for (int idx = 0; idx < ctx.eval_count; ++idx) {
       const EvalPoint& ev = ctx.evals[std::size_t(idx)];
@@ -473,6 +471,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   WindowContext ctx;
   ctx.steps = int(base.sigmas.size()) - 1;
   ctx.seq_steps = seq_steps;
+  ctx.carry_sigma = seq_steps > 0 ? window::carry_sigma(base.sigmas, seq_steps) : 0.f;
   ctx.evals = eval_schedule(base.sampler, base.sigmas);
   ctx.eval_count = int(ctx.evals.size());
   for (const EvalPoint& ev : ctx.evals)
@@ -499,7 +498,7 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
 
   ctx.win_reqs.reserve(windows.size());
   for (const ContextWindow& w : windows)
-    ctx.win_reqs.push_back(build_window_request(base, w, seq_steps > 0, false));
+    ctx.win_reqs.push_back(build_window_request(base, w, seq_steps > 0, false, seq_steps));
   ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask || !ctx.is_shared_rope;
   build_window_modulations(b, base, windows, ctx);
 
@@ -546,11 +545,9 @@ void copy_carry_d2d(const Buffers& b, const WindowContext& ctx, const ContextWin
                     cudaStream_t stream) {
   if (!win.pin_video.empty()) {
     const int src_v = (win.video_begin + win.pin_video.begin) - prev.video_begin;
-    const std::size_t pitch = std::size_t(ctx.win_t) * ctx.hw * sizeof(float);
-    const std::size_t width = std::size_t(win.pin_video.len()) * ctx.hw * sizeof(float);
-    CUDA_CHECK(cudaMemcpy2DAsync(b.latents.clean + std::size_t(win.pin_video.begin) * ctx.hw, pitch,
-                                 b.denoised + std::size_t(src_v) * ctx.hw, pitch, width, latent_channels,
-                                 cudaMemcpyDeviceToDevice, stream));
+    const float* src_ptr = ctx.carry_sigma > 0.f ? b.x : b.denoised;
+    detail::copy_phase1_video_carry(src_ptr, b.latents.clean, b.latents.noise, b.latents.mask, b.x_in, ctx.win_t,
+                                    ctx.hw, src_v, win.pin_video, ctx.has_video_mask, ctx.carry_sigma, stream);
   }
   if (!ctx.audio_forced && ctx.win_a_floats > 0 && !win.pin_audio.empty()) {
     const int src_a = (win.audio_begin + win.pin_audio.begin) - prev.audio_begin;
@@ -569,53 +566,88 @@ void upload_phase1_window(const Buffers& b, const Request& base, std::span<const
   upload_cond_tail(b, ctx, win, st.cond_v, st.cond_a, stream);
 
   if (b.latents.mask != nullptr) {
+    const bool merge_video_carry_mask = ctx.has_video_mask && wi > 0 && !win.pin_video.empty();
     const std::pair<PinSpan, PinSpan> sig{win.pin_video, win.pin_audio};
-    if (ctx.has_video_mask || ctx.has_audio_mask || sig != prev_mask_sig) {
+    if (merge_video_carry_mask) {
+      std::memcpy(st.mask_v, ctx.win_reqs[wi].mask_video.data(), ctx.win_v_floats * sizeof(float));
+      CUDA_CHECK(
+          cudaMemcpyAsync(b.latents.mask, st.mask_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
+      st.mask_ev.record(stream);
+    } else if (ctx.has_video_mask || ctx.has_audio_mask || sig != prev_mask_sig) {
       if (!ctx.win_reqs[wi].mask_video.empty())
         std::memcpy(st.mask_v, ctx.win_reqs[wi].mask_video.data(), ctx.win_v_floats * sizeof(float));
       else
         std::fill_n(st.mask_v, ctx.win_v_floats, 1.f);
-      CUDA_CHECK(cudaMemcpyAsync(b.latents.mask, st.mask_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
-      if (ctx.win_a_floats > 0) {
-        if (!ctx.win_reqs[wi].mask_audio.empty())
-          std::memcpy(st.mask_a, ctx.win_reqs[wi].mask_audio.data(), ctx.win_a_floats * sizeof(float));
-        else
-          std::fill_n(st.mask_a, ctx.win_a_floats, ctx.audio_forced ? 0.f : 1.f);
-        CUDA_CHECK(cudaMemcpyAsync(b.latents.mask + ctx.win_v_floats, st.mask_a, ctx.win_a_floats * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream));
-      }
-      prev_mask_sig = sig;
+      if (!win.pin_video.empty()) detail::stamp_phase1_video_mask(st.mask_v, ctx.win_t, ctx.hw, win.pin_video);
+      CUDA_CHECK(
+          cudaMemcpyAsync(b.latents.mask, st.mask_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
     }
+    if (ctx.win_a_floats > 0 && (ctx.has_video_mask || ctx.has_audio_mask || sig != prev_mask_sig)) {
+      if (!ctx.win_reqs[wi].mask_audio.empty())
+        std::memcpy(st.mask_a, ctx.win_reqs[wi].mask_audio.data(), ctx.win_a_floats * sizeof(float));
+      else
+        std::fill_n(st.mask_a, ctx.win_a_floats, ctx.audio_forced ? 0.f : 1.f);
+      CUDA_CHECK(cudaMemcpyAsync(b.latents.mask + ctx.win_v_floats, st.mask_a, ctx.win_a_floats * sizeof(float),
+                                 cudaMemcpyHostToDevice, stream));
+    }
+    prev_mask_sig = sig;
 
     if (ctx.has_video_mask && !ctx.win_reqs[wi].clean_video.empty()) {
       std::memcpy(st.clean_v, ctx.win_reqs[wi].clean_video.data(), ctx.win_v_floats * sizeof(float));
-      CUDA_CHECK(cudaMemcpyAsync(b.latents.clean, st.clean_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(
+          cudaMemcpyAsync(b.latents.clean, st.clean_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
     } else {
       CUDA_CHECK(cudaMemsetAsync(b.latents.clean, 0, ctx.win_v_floats * sizeof(float), stream));
     }
     if (ctx.win_a_floats > 0) {
       if ((ctx.audio_forced || ctx.has_audio_mask) && base.clean_audio.size() >= ctx.total_a_floats) {
-        copy_audio(base.clean_audio.data(), base.audio_t, win.audio_begin, st.clean_a, ctx.win_audio_t, 0, ctx.win_audio_t);
+        copy_audio(base.clean_audio.data(), base.audio_t, win.audio_begin, st.clean_a, ctx.win_audio_t, 0,
+                   ctx.win_audio_t);
         CUDA_CHECK(cudaMemcpyAsync(b.latents.clean + ctx.win_v_floats, st.clean_a, ctx.win_a_floats * sizeof(float),
                                    cudaMemcpyHostToDevice, stream));
       } else {
         CUDA_CHECK(cudaMemsetAsync(b.latents.clean + ctx.win_v_floats, 0, ctx.win_a_floats * sizeof(float), stream));
       }
     }
-    if (wi > 0) copy_carry_d2d(b, ctx, windows[wi - 1], win, stream);
 
-    if (base.noise_video.size() >= ctx.total_v_floats) {
-      if (ctx.has_video_mask) {
+    const bool use_carry_noise = window::needs_carry_prefix_aug(ctx.seq_steps, ctx.carry_sigma, base.prefix_noise_aug);
+    if (ctx.has_video_mask) {
+      if (base.noise_video.size() >= ctx.total_v_floats)
         copy_video(base.noise_video.data(), base.video_t, win.video_begin, st.noise_v, ctx.win_t, 0, ctx.win_t, ctx.hw);
-        CUDA_CHECK(cudaMemcpyAsync(b.latents.noise, st.noise_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
-      } else if (wi > 0 && !win.pin_video.empty()) {
-        const int carry_v = win.pin_video.len();
-        copy_video(base.noise_video.data(), base.video_t, win.video_begin + win.pin_video.begin, st.noise_v, carry_v, 0, carry_v, ctx.hw);
+      else
+        std::fill_n(st.noise_v, ctx.win_v_floats, 0.f);
+      if (wi > 0 && !win.pin_video.empty() && use_carry_noise)
+        detail::fill_phase1_carry_noise(st.noise_v, ctx.win_reqs[wi].mask_video, ctx.win_t, ctx.hw, win.pin_video,
+                                        base.seed, int(wi));
+      CUDA_CHECK(
+          cudaMemcpyAsync(b.latents.noise, st.noise_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
+    } else if (wi > 0 && !win.pin_video.empty() && ctx.carry_sigma == 0.f) {
+      const int carry_v = win.pin_video.len();
+      const std::size_t carry_floats = std::size_t(latent_channels) * carry_v * ctx.hw;
+      bool upload_noise = false;
+      if (use_carry_noise) {
+        window::fill_carry_noise({st.noise_v, carry_floats}, base.seed, int(wi));
+        upload_noise = true;
+      } else if (base.noise_video.size() >= ctx.total_v_floats) {
+        copy_video(base.noise_video.data(), base.video_t, win.video_begin + win.pin_video.begin, st.noise_v, carry_v, 0,
+                   carry_v, ctx.hw);
+        upload_noise = true;
+      }
+      if (upload_noise) {
         const std::size_t width = std::size_t(carry_v) * ctx.hw * sizeof(float);
         CUDA_CHECK(cudaMemcpy2DAsync(b.latents.noise + std::size_t(win.pin_video.begin) * ctx.hw,
                                      std::size_t(ctx.win_t) * ctx.hw * sizeof(float), st.noise_v, width, width,
                                      latent_channels, cudaMemcpyHostToDevice, stream));
       }
+    }
+
+    if (wi > 0) copy_carry_d2d(b, ctx, windows[wi - 1], win, stream);
+
+    if (merge_video_carry_mask) {
+      gpu::sync_stage(st.mask_ev);
+      detail::stamp_phase1_video_mask(st.mask_v, ctx.win_t, ctx.hw, win.pin_video);
+      CUDA_CHECK(
+          cudaMemcpyAsync(b.latents.mask, st.mask_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
     }
   }
 
@@ -623,7 +655,8 @@ void upload_phase1_window(const Buffers& b, const Request& base, std::span<const
   CUDA_CHECK(cudaMemcpyAsync(b.x, st.x_v, ctx.win_v_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
   if (ctx.win_a_floats > 0) {
     copy_audio(base.audio.data(), base.audio_t, win.audio_begin, st.x_a, ctx.win_audio_t, 0, ctx.win_audio_t);
-    CUDA_CHECK(cudaMemcpyAsync(b.x + ctx.win_v_floats, st.x_a, ctx.win_a_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(
+        cudaMemcpyAsync(b.x + ctx.win_v_floats, st.x_a, ctx.win_a_floats * sizeof(float), cudaMemcpyHostToDevice, stream));
   }
 }
 
@@ -686,6 +719,9 @@ int run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx
     const StepCoeffs coeffs = step_coeffs(base.sampler, base.sigmas, step, base.shift_video);
     eval_stage(eval_idx, ctx.evals[std::size_t(eval_idx)], b.x);
     if (sub) {
+      if (ctx.carry_sigma > 0.f && !win.pin_video.empty())
+        detail::restore_phase1_carry_x(b.x, b.latents.clean, b.latents.mask, b.x_in, ctx.win_t, ctx.hw, win.pin_video,
+                                       ctx.has_video_mask, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, ctx.win_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
       const StepCoeffs sc = substep_coeffs(base.sampler, base.sigmas, step);
       steps::linear(b.denoised, b.x, nullptr, nullptr, nullptr, ctx.win_floats, {sc.w0, sc.c_x, 0.f, 0.f, 0.f}, stream);
@@ -732,6 +768,9 @@ int run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx
     }
     if (!sub && step + 1 < ctx.seq_steps && history_count(base.sampler) > 0) hist.push(b.denoised, ctx.win_floats, stream);
   }
+  if (ctx.carry_sigma > 0.f && !win.pin_video.empty())
+    detail::restore_phase1_carry_x(b.x, b.latents.clean, b.latents.mask, b.x_in, ctx.win_t, ctx.hw, win.pin_video,
+                                   ctx.has_video_mask, stream);
   return completed_steps;
 }
 
@@ -816,6 +855,10 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
                           WindowContext& ctx, RestoreReblock& restore_reblock, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   if (ctx.seq_steps > 0) {
+    for (Request& wr : ctx.win_reqs) {
+      wr.carry_video = {};
+      wr.carry_sigma = 0.f;
+    }
     if (!ctx.has_video_mask && !ctx.audio_forced && !ctx.has_audio_mask) {
       for (Request& wr : ctx.win_reqs) { wr.mask_video.clear(); wr.mask_audio.clear(); }
       ctx.phase2_disable_mask = true;
@@ -1142,6 +1185,90 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
 
 }
 
+namespace detail {
+
+void stamp_phase1_video_mask(float* mask_video, int win_t, int hw, PinSpan pin_video) {
+  if (mask_video == nullptr || pin_video.empty() || win_t <= 0 || hw <= 0) return;
+  const std::size_t hw_sz = std::size_t(hw);
+  const std::size_t win_t_sz = std::size_t(win_t);
+  for (int c = 0; c < latent_channels; ++c) {
+    for (int t = pin_video.begin; t < pin_video.end; ++t) {
+      float* row = mask_video + (std::size_t(c) * win_t_sz + std::size_t(t)) * hw_sz;
+      for (std::size_t p = 0; p < hw_sz; ++p)
+        if (row[p] >= window::k_open_mask_threshold) row[p] = 0.f;
+    }
+  }
+}
+
+void fill_phase1_carry_noise(float* noise_video, std::span<const float> base_mask, int win_t, int hw, PinSpan pin_video,
+                             std::uint64_t seed, int window_index) {
+  if (noise_video == nullptr || pin_video.empty() || win_t <= 0 || hw <= 0) return;
+  const int carry_v = pin_video.len();
+  const std::size_t hw_sz = std::size_t(hw);
+  const std::size_t win_t_sz = std::size_t(win_t);
+  const std::size_t carry_v_sz = std::size_t(carry_v);
+  std::vector<float> carry_noise(std::size_t(latent_channels) * carry_v_sz * hw_sz);
+  window::fill_carry_noise(carry_noise, seed, window_index);
+  for (int c = 0; c < latent_channels; ++c) {
+    for (int k = 0; k < carry_v; ++k) {
+      const std::size_t dst_off = (std::size_t(c) * win_t_sz + std::size_t(pin_video.begin + k)) * hw_sz;
+      const std::size_t src_off = (std::size_t(c) * carry_v_sz + std::size_t(k)) * hw_sz;
+      for (std::size_t p = 0; p < hw_sz; ++p)
+        if (base_mask.empty() || base_mask[dst_off + p] >= window::k_open_mask_threshold)
+          noise_video[dst_off + p] = carry_noise[src_off + p];
+    }
+  }
+}
+
+void copy_phase1_video_carry(const float* src_latent, float* clean_dst, float* noise_dst, const float* base_mask_dev,
+                             float* scratch_x_in, int win_t, int hw, int src_t_begin, PinSpan pin_video,
+                             bool has_video_mask, float carry_sigma, cudaStream_t stream) {
+  if (pin_video.empty() || win_t <= 0 || hw <= 0) return;
+  const std::size_t pitch = std::size_t(win_t) * hw * sizeof(float);
+  const std::size_t width = std::size_t(pin_video.len()) * hw * sizeof(float);
+  const std::size_t dst_off = std::size_t(pin_video.begin) * hw;
+  const std::size_t src_off = std::size_t(src_t_begin) * hw;
+  if (!has_video_mask) {
+    CUDA_CHECK(cudaMemcpy2DAsync(clean_dst + dst_off, pitch, src_latent + src_off, pitch, width, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+    return;
+  }
+  const std::size_t win_v_floats = std::size_t(latent_channels) * win_t * hw;
+  const float open_thresh = std::nextafter(window::k_open_mask_threshold, 0.f);
+  CUDA_CHECK(cudaMemsetAsync(scratch_x_in, 0, win_v_floats * sizeof(float), stream));
+  auto merge_into = [&](float* target_dev) {
+    CUDA_CHECK(cudaMemcpy2DAsync(scratch_x_in + dst_off, pitch, src_latent + src_off, pitch, width, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+    steps::mask_output(target_dev, base_mask_dev, scratch_x_in, win_v_floats, stream, open_thresh, win_v_floats);
+    CUDA_CHECK(cudaMemcpy2DAsync(target_dev + dst_off, pitch, scratch_x_in + dst_off, pitch, width, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+  };
+  merge_into(clean_dst);
+  if (carry_sigma > 0.f && noise_dst != nullptr) merge_into(noise_dst);
+}
+
+void restore_phase1_carry_x(float* x_dev, const float* clean_dev, const float* mask_dev, float* scratch_x_in,
+                            int win_t, int hw, PinSpan pin_video, bool has_video_mask, cudaStream_t stream) {
+  if (pin_video.empty() || win_t <= 0 || hw <= 0) return;
+  const std::size_t pitch = std::size_t(win_t) * hw * sizeof(float);
+  const std::size_t width = std::size_t(pin_video.len()) * hw * sizeof(float);
+  const std::size_t off = std::size_t(pin_video.begin) * hw;
+  if (!has_video_mask) {
+    CUDA_CHECK(cudaMemcpy2DAsync(x_dev + off, pitch, clean_dev + off, pitch, width, latent_channels,
+                                 cudaMemcpyDeviceToDevice, stream));
+    return;
+  }
+  const std::size_t win_v_floats = std::size_t(latent_channels) * win_t * hw;
+  CUDA_CHECK(cudaMemsetAsync(scratch_x_in, 0, win_v_floats * sizeof(float), stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(scratch_x_in + off, pitch, x_dev + off, pitch, width, latent_channels,
+                               cudaMemcpyDeviceToDevice, stream));
+  steps::mask_output(clean_dev, mask_dev, scratch_x_in, win_v_floats, stream, 0.f, win_v_floats);
+  CUDA_CHECK(cudaMemcpy2DAsync(x_dev + off, pitch, scratch_x_in + off, pitch, width, latent_channels,
+                               cudaMemcpyDeviceToDevice, stream));
+}
+
+}  // namespace detail
+
 plan::Settings windowed_attention(plan::Settings attention) noexcept {
   attention.reuse_blocks = 0;
   attention.reuse_adaptive = false;
@@ -1152,7 +1279,8 @@ plan::Settings windowed_attention(plan::Settings attention) noexcept {
 }
 
 Request make_window_request(const Request& base, const ContextWindow& win) {
-  return build_window_request(base, win, true, true);
+  const int steps = base.sigmas.size() >= 2 ? int(base.sigmas.size()) - 1 : 0;
+  return build_window_request(base, win, true, true, steps);
 }
 
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps) {
@@ -1177,7 +1305,7 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
     if (any_pin_v && tmpl.pin_video.empty() && tmpl.video_len > 1) tmpl.pin_video = {0, 1};
     if (any_pin_a && tmpl.pin_audio.empty() && tmpl.audio_len > 1) tmpl.pin_audio = {0, 1};
   }
-  Request out = build_window_request(base, tmpl, seq_steps > 0, true);
+  Request out = build_window_request(base, tmpl, seq_steps > 0, true, seq_steps);
   if (out.text.size() < max_text) out.text.resize(max_text, __nv_bfloat16{});
   for (std::size_t i = 0; i < windows.size(); ++i) {
     if (i == best || same_layout_plan(windows[i].layout, out.layout)) continue;
@@ -1190,7 +1318,7 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
     const int k = std::clamp(seq_steps, 0, steps);
     const std::vector<EvalPoint> evals = eval_schedule(base.sampler, base.sigmas);
     auto scan = [&](const ContextWindow& w, bool with_pins, int s_beg, int s_end) {
-      const Request cand = build_window_request(base, w, with_pins, false);
+      const Request cand = build_window_request(base, w, with_pins, false, with_pins ? k : 0);
       for (const EvalPoint& ev : evals) {
         if (ev.step < s_beg || ev.step >= s_end) continue;
         const Modulation m =

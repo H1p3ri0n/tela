@@ -650,6 +650,7 @@ void stamp_mask_bridges(model::Request& r, const Encoded& e, const Geometry& g, 
 void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, AudioMode eff_audio,
                         const tela_inputs& inputs, const PackSettings& settings, bool allow_cfg) {
   const std::uint64_t seed = inputs.seed;
+  r.seed = seed;
   r.text = e.prompt.states;
   r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
   r.prefix_noise_aug = settings.prefix_noise_aug;
@@ -706,16 +707,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     }
   }
   stamp_mask_bridges(r, e, g, eff_audio);
-  if (settings.resume_step > 0) {
-    if (settings.resume_step >= int(settings.knots.size()) - 1)
-      fail("pack: resume_step " + std::to_string(settings.resume_step) + " must be < total steps " +
-           std::to_string(int(settings.knots.size()) - 1));
-    r.sigmas.assign(settings.knots.begin() + settings.resume_step, settings.knots.end());
-  } else {
-    r.sigmas = (settings.denoise < 1.f - 1e-6f)
-                   ? inpaint::denoise_sigmas(settings.knots, settings.denoise)
-                   : settings.knots;
-  }
+  r.sigmas = effective_sigmas(settings);
   r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
@@ -948,8 +940,20 @@ int snap_window_tokens(int frames) { return h3_quantum().snap_window_tokens(fram
 
 int snap_carry_tokens(int frames) { return h3_quantum().snap_carry_tokens(frames); }
 
-WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide) {
-  return window::resolve_schedule(blend, h3_quantum(), steps, has_guide);
+std::vector<float> effective_sigmas(const PackSettings& settings) {
+  check_knots(settings.knots, "pack");
+  if (settings.resume_step > 0) {
+    if (settings.resume_step >= int(settings.knots.size()) - 1)
+      fail("pack: resume_step " + std::to_string(settings.resume_step) + " must be < total steps " +
+           std::to_string(int(settings.knots.size()) - 1));
+    return std::vector<float>(settings.knots.begin() + settings.resume_step, settings.knots.end());
+  }
+  return (settings.denoise < 1.f - 1e-6f) ? inpaint::denoise_sigmas(settings.knots, settings.denoise) : settings.knots;
+}
+
+WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide,
+                                       std::span<const float> sigmas) {
+  return window::resolve_schedule(blend, h3_quantum(), steps, has_guide, sigmas);
 }
 
 int window_pixel_frames(int latent_t) { return h3_quantum().pixel_frames(latent_t); }
@@ -1220,8 +1224,9 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
   if (g.has_any_vae_guide() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
     fail("windowed MultiDiffusion does not support --ref-tokens codec/pcrg or --ref-mask; pass --ref-tokens full or set --window-frames 0");
   if (model::history_count(c.sampler) > 0) {
-    const int steps = std::max(1, c.steps);
-    const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_any_vae_guide());
+    const int steps = c.sigmas.size() >= 2 ? int(c.sigmas.size()) - 1 : 1;
+    const std::span<const float> valid_sigmas = c.sigmas.size() >= 2 ? c.sigmas : std::span<const float>{};
+    const WindowSchedule ws = resolve_window_schedule(c.window_blend, steps, g.has_any_vae_guide(), valid_sigmas);
     if (ws.seq_steps < steps)
       fail("sampler: " + std::string(parse::name_of(model::sampler_names, c.sampler)) +
            " is not supported with blended windowing; use --window-blend pin or a 0-history sampler (lcm, euler, piflow, res_2s, euler_ancestral)");

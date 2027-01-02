@@ -524,6 +524,65 @@ void test_issue_737_window_fail_closed_and_replan() {
   }
 }
 
+void test_magi2_sigma_warmup_and_budget_parity() {
+  const window::Quantum q = window_quantum(12.5);
+  const window::Plan multi = window::plan(q, 20, q.audio_ticks(20), 0, 37, 0);
+  require(multi.is_windowed(), "multi-window MAGI-2 plan");
+
+  const Schedule sched16 = build_schedule(16, {}, 7.0f, 3.0f, 1.0f);
+  const Schedule sched6 = build_schedule(6, {}, 7.0f, 3.0f, 1.0f);
+  const window::Blend warm_auto{window::BlendMode::warmup, -1, 0};
+  const window::Schedule ws16 = window::resolve_schedule(warm_auto, q, 16, false, sched16.video_ts);
+  const window::Schedule ws6 = window::resolve_schedule(warm_auto, q, 6, false, sched6.video_ts);
+  require(ws16.seq_steps == 14 && ws16.carry_tokens == 1, "MAGI-2 16-step shift=7 auto warmup picks k=14");
+  require(ws6.seq_steps == 5 && ws6.carry_tokens == 1, "MAGI-2 6-step DMD2 shift=7 auto warmup clamps to k=5");
+
+  const float cs16 = window::carry_sigma(sched16.video_ts, ws16.seq_steps);
+  const float cs6 = window::carry_sigma(sched6.video_ts, ws6.seq_steps);
+  require(cs16 > 0.f && cs16 <= window::k_warmup_target_sigma + 1e-6f, "MAGI-2 16-step carry_sigma <= 0.50");
+  require(cs6 > window::k_warmup_target_sigma && cs6 < 1.f, "MAGI-2 6-step DMD2 carry_sigma > 0.50 at k=5");
+
+  FamilyExtras ex_euler{};
+  ex_euler.sampler = model::Sampler::euler;
+  FamilyExtras ex_dpm{};
+  ex_dpm.sampler = model::Sampler::dpmpp_2m;
+  validate_window_compat(ex_euler, 1.0f, multi, ws16, 16);
+  validate_window_compat(ex_euler, 1.0f, multi, ws6, 6);
+  expect_validation_error([&] { validate_window_compat(ex_dpm, 1.0f, multi, ws16, 16); },
+                          "dpmpp_2m rejected on sigma-aware 16-step warmup");
+  expect_validation_error([&] { validate_window_compat(ex_euler, 2.0f, multi, ws6, 6); },
+                          "CFG > 1 rejected on sigma-aware 6-step warmup");
+
+  const window::Schedule ws_pin = window::resolve_schedule(window::Blend{window::BlendMode::pin}, q, 16, false,
+                                                           sched16.video_ts);
+  const float cs_pin = window::carry_sigma(sched16.video_ts, ws_pin.seq_steps);
+  require(cs_pin == 0.f, "pin schedule has carry_sigma == 0");
+
+  const bool aug_warmup = window::needs_carry_prefix_aug(ws16.seq_steps, cs16, 0.15f);
+  const bool aug_pin = window::needs_carry_prefix_aug(ws_pin.seq_steps, cs_pin, 0.15f);
+  require(!aug_warmup, "warmup with carry_sigma > 0 disables prefix-aug scratch even when prefix_noise_aug=0.15");
+  require(aug_pin, "pin with prefix_noise_aug=0.15 enables prefix-aug scratch");
+
+  StepArenaParams base_params{
+      .vid_elems = 48u * 9u * 16u,
+      .vid_all_elems = 48u * 9u * 16u,
+      .aud_elems = 64u * 64u,
+      .aud_all_elems = 64u * 64u,
+      .text_bf16_elems = 64u * 3584u,
+      .cond_rows = 512u,
+      .max_total_rows = 512u,
+      .is_windowed = true,
+      .need_prefix_aug = aug_warmup,
+      .need_v_mask = true,
+      .need_a_mask = true,
+  };
+  const StepArenaLayout lay_warmup = plan_step_arena(build_step_arena_spec(base_params));
+  base_params.need_prefix_aug = aug_pin;
+  const StepArenaLayout lay_pin = plan_step_arena(build_step_arena_spec(base_params));
+  require(lay_pin.total_bytes >= lay_warmup.total_bytes + 3u * base_params.vid_elems * sizeof(float),
+          "warmup skips 3 full-window prefix-aug VRAM buffers compared to pin+aug");
+}
+
 }  // namespace
 
 int main() {
@@ -535,5 +594,6 @@ int main() {
     test_stitch_segments_oracle();
     test_step_arena_layout();
     test_issue_737_window_fail_closed_and_replan();
+    test_magi2_sigma_warmup_and_budget_parity();
   });
 }

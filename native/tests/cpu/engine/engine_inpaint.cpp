@@ -639,8 +639,8 @@ void test_pack_and_modulation_invariants() {
                      p1_req.mask_audio[7] == 0.f && p1_req.mask_audio[8] == 1.f && p1_req.mask_audio[19] == 1.f,
                  "make_window_request pins interior audio span [pin_audio.begin, pin_audio.end) only");
   const model::Modulation p1_mod = model::assign_modulation(p1_req, unmasked.sigmas[0]);
-  check::require(!wu_req.mask_video.empty() && !wu_req.mask_audio.empty(),
-                 "make_window_request(seq_steps>0) allocates masks even when windows[0] is best without pins");
+  check::require(!wu_req.carry_video.empty() && wu_req.mask_video.empty() && !wu_req.mask_audio.empty(),
+                 "make_window_request(seq_steps>0) sets carry_video (keeping mask_video un-merged) and audio mask even when windows[0] is best without pins");
   check::require(wu_req.min_ranges >= int(p1_mod.ranges.size()) && wu_req.min_timesteps >= int(p1_mod.timesteps.size()) &&
                      wu_req.force_video_head_t,
                  "make_window_request(seq_steps>0) captures 3-range Phase 1 video + audio carry modulation maxima");

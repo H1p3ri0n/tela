@@ -558,18 +558,21 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
       window_prompts(opts, model, codecs, s, stream, out, on_prompt_miss);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
-  s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);
+  s.window_schedule =
+      engine::resolve_window_schedule(opts.window_blend, steps, has_guide, s.wpacked.base_request.sigmas);
+  const float carry_sig = window::carry_sigma(s.wpacked.base_request.sigmas, s.window_schedule.seq_steps);
   const std::string blend_label = window::format_blend(opts.window_blend);
   const int carry_tok = s.window_schedule.seq_steps <= 0
                             ? 0
                             : (s.window_schedule.carry_tokens > 0 ? s.window_schedule.carry_tokens : s.wplan.overlap_t);
   const int carry_f = carry_tok > 0 ? engine::window_pixel_frames(carry_tok) : 0;
   log("context_window",
-      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={} seq_steps={}/{} carry={}({}f)",
+      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={} seq_steps={}/{} "
+                  "carry={}({}f) carry_sigma={:.3f}",
                   s.wplan.auto_windowed ? "auto" : "explicit", s.geometry.video_t, s.geometry.frames,
                   s.wplan.window_t, engine::window_pixel_frames(s.wplan.window_t), s.wplan.stride_t, s.wplan.overlap_t,
                   s.wplan.windows.size(), opts.is_window_rope_global ? "global" : "local", blend_label,
-                  s.window_schedule.seq_steps, steps, carry_tok, carry_f));
+                  s.window_schedule.seq_steps, steps, carry_tok, carry_f, carry_sig));
   if (s.wplan.auto_windowed) {
     const double need_gib = double(s.wplan.est_single_pass_bytes) / double(std::size_t(1) << 30);
     const double bud_gib = double(eff_budget_bytes) / double(std::size_t(1) << 30);
@@ -909,6 +912,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
         "latent-upscaler: split mode (:<S1>+<S2>) holds stage 1 at step S1 via --stop-after-step and cannot run with "
         "context windowing; use --window-frames 0, or :denoise=<d> / upscale-only with windows",
         "latent-upscaler");
+  const std::vector<float> eff_sigmas = engine::effective_sigmas(s.eff_pack);
   engine::check_render_compat(
       s.geometry, s.wplan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
@@ -921,7 +925,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .audio_window = s.eff_pack.audio_window,
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
-       .steps = steps,
+       .sigmas = eff_sigmas,
        .stop_after_step = stop_step,
        .has_guidance = !s.eff_pack.guidance.is_default(),
        .guide_clips = opts.guide_clips});

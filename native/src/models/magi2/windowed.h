@@ -62,6 +62,7 @@ struct WindowedSamplingRequest {
   float denoise = 1.0f;
   float cfg_scale = 1.0f;
   float prefix_noise_aug = 0.0f;
+  std::uint64_t seed = 0;
   bool is_window_rope_global = false;
   plan::Settings attention{};
   bool has_dub = false;

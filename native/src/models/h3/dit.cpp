@@ -66,37 +66,49 @@ int tag_of(layout::Kind kind) {
   throw std::runtime_error("modulation: unknown segment kind");
 }
 
-std::vector<float> video_row_timesteps(std::span<const float> mask, int frames, int h, int w, float stream_t,
-                                       float sigma, float pin, float diff_threshold) {
-  if (frames <= 0 || h <= 0 || w <= 0 || (h % patch) != 0 || (w % patch) != 0 || mask.empty()) return {};
-  if (std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return {};
+std::vector<float> video_row_timesteps(std::span<const float> mask, window::PinSpan carry_video, int frames, int h,
+                                       int w, float stream_t, float sigma, float base_pin, float carry_pin,
+                                       float diff_threshold) {
+  if (frames <= 0 || h <= 0 || w <= 0 || (h % patch) != 0 || (w % patch) != 0) return {};
+  const bool has_carry = !carry_video.empty();
+  const bool mask_all_open =
+      mask.empty() || std::all_of(mask.begin(), mask.end(), [](float m) { return m >= window::k_open_mask_threshold; });
+  if (mask_all_open && !has_carry) return {};
   const std::size_t expected = std::size_t(latent_channels) * std::size_t(frames) * std::size_t(h) * std::size_t(w);
-  if (mask.size() != expected) throw std::runtime_error("request: video mask shape does not match latent dimensions");
+  if (!mask.empty() && mask.size() != expected)
+    throw std::runtime_error("request: video mask shape does not match latent dimensions");
 
   const int ph = h / patch, pw = w / patch;
   const std::size_t hw = std::size_t(h) * std::size_t(w);
   const std::size_t t_hw = std::size_t(frames) * hw;
   std::vector<float> out(std::size_t(frames) * ph * pw, stream_t);
   for (int t = 0; t < frames; ++t) {
+    const bool in_carry = t >= carry_video.begin && t < carry_video.end;
     for (int py = 0; py < ph; ++py) {
       for (int px = 0; px < pw; ++px) {
-        float m = 0.f;
-        const std::size_t cell = std::size_t(t) * hw + std::size_t(2 * py) * w + std::size_t(2 * px);
-        for (int c = 0; c < latent_channels; ++c) {
-          const float* p = mask.data() + std::size_t(c) * t_hw + cell;
-          m = std::max({m, p[0], p[1], p[w], p[w + 1]});
+        float m = 1.f;
+        if (!mask.empty()) {
+          m = 0.f;
+          const std::size_t cell = std::size_t(t) * hw + std::size_t(2 * py) * w + std::size_t(2 * px);
+          for (int c = 0; c < latent_channels; ++c) {
+            const float* p = mask.data() + std::size_t(c) * t_hw + cell;
+            m = std::max({m, p[0], p[1], p[w], p[w + 1]});
+          }
+          m = std::clamp(m, 0.f, 1.f);
         }
-        m = std::clamp(m, 0.f, 1.f);
+        const bool is_carry_only = in_carry && (mask.empty() || m >= window::k_open_mask_threshold);
         float t_row = stream_t;
-        if (diff_threshold >= 0.f) {
-          t_row = (m > 1e-6f && m > diff_threshold) ? stream_t : pin;
-        } else if (m >= 1.f - 1e-3f) {
+        if (is_carry_only) {
+          t_row = carry_pin;
+        } else if (diff_threshold >= 0.f) {
+          t_row = (m > 1e-6f && m > diff_threshold) ? stream_t : base_pin;
+        } else if (m >= window::k_open_mask_threshold) {
           t_row = stream_t;
         } else if (m <= 1e-6f) {
-          t_row = pin;
+          t_row = base_pin;
         } else {
           const double q = std::ceil(double(m) * double(k_mask_levels)) / double(k_mask_levels);
-          t_row = (q >= 1.0 - 1e-6) ? stream_t : float(std::min(1.0 - q * double(sigma), double(pin)));
+          t_row = (q >= 1.0 - 1e-6) ? stream_t : float(std::min(1.0 - q * double(sigma), double(base_pin)));
         }
         out[(std::size_t(t) * ph + py) * pw + px] = t_row;
       }
@@ -912,9 +924,13 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
   const float sigma_audio = std::max(view.sigmas.audio, 1e-6f);
   const float t_v = 1.f - sigma_v;
   const float t_a = 1.f - shift_sigma(sigma_audio, request.shift_video, request.shift_audio);
+  const float base_pin =
+      window::pinned_video_timestep(request.carry_sigma > 0.f ? 0.f : request.prefix_noise_aug, sigma_v, k_visual_pin);
+  const float t_carry = window::pinned_video_timestep(
+      window::pin_sigma(request.carry_sigma, request.prefix_noise_aug, sigma_v), sigma_v, k_visual_pin);
   const std::vector<float> video_rows_t =
-      video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
-                          pinned_video_timestep(request.prefix_noise_aug, sigma_v, k_visual_pin), diff_threshold);
+      video_row_timesteps(request.mask_video, request.carry_video, request.video_t, view.video_h, view.video_w, t_v,
+                          sigma_v, base_pin, t_carry, diff_threshold);
   const std::vector<float> audio_frames_t =
       frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
                       std::max(t_a, k_audio_pin));

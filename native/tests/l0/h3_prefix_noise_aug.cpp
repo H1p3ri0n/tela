@@ -1,7 +1,9 @@
 #include "common/gpu_support.h"
 
 #include "models/common/sampler.h"
+#include "models/common/window.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_sampler_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -204,8 +206,353 @@ void run_prefix_noise_aug_gpu_oracle() {
   vram.check_clean("h3_prefix_noise_aug");
 }
 
+void run_warmup_c_t_hw_carry_and_mixed_mask_oracle() {
+  constexpr int k_win_t = 12, k_h = 8, k_w = 8;
+  constexpr int k_hw = k_h * k_w;
+  constexpr std::size_t k_v_floats = std::size_t(latent_channels) * std::size_t(k_win_t) * std::size_t(k_hw);
+  const PinSpan k_pin{5, 7};
+  constexpr int k_src_t = 10;
+  constexpr float k_carry_sigma = 0.571429f;
+  const std::vector<float> k_pika_sigmas = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+
+  test_gpu::Rng rng(0xC0FFEE1234ULL);
+  const std::vector<float> h_prev_x = test_gpu::rand_f32(rng, k_v_floats, 1.4, -0.3);
+  const std::vector<float> h_cur_x = test_gpu::rand_f32(rng, k_v_floats, 1.2, 0.2);
+  const std::vector<float> h_base_clean = test_gpu::rand_f32(rng, k_v_floats, 1.1, 0.5);
+  const std::vector<float> h_base_noise = test_gpu::rand_f32(rng, k_v_floats, 1.0, 0.0);
+  const std::vector<float> h_step_noise = test_gpu::rand_f32(rng, k_v_floats, 1.0, 0.0);
+  const std::vector<float> h_model_den = test_gpu::rand_f32(rng, k_v_floats, 0.9, -0.2);
+
+  test_gpu::VramScope vram;
+  {
+    const DeviceBuf<float> d_prev_x(h_prev_x);
+    DeviceBuf<float> d_x(h_cur_x), d_clean(k_v_floats), d_noise(k_v_floats), d_mask(k_v_floats);
+    DeviceBuf<float> d_x_in(k_v_floats), d_den(h_model_den), d_step_noise(h_step_noise);
+    cudaStream_t stream = nullptr;
+
+    {
+      Request req;
+      req.video_t = k_win_t;
+      req.video_h = k_h;
+      req.video_w = k_w;
+      req.visual_aug = k_visual_pin;
+      req.prefix_noise_aug = 0.15f;
+      req.carry_video = k_pin;
+      req.carry_sigma = k_carry_sigma;
+      req.sigmas = k_pika_sigmas;
+
+      std::vector<float> h_mask(k_v_floats, 1.f);
+      detail::stamp_phase1_video_mask(h_mask.data(), k_win_t, k_hw, k_pin);
+      d_mask.upload(h_mask);
+      CUDA_CHECK(cudaMemsetAsync(d_clean.ptr, 0, k_v_floats * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(d_noise.ptr, 0, k_v_floats * sizeof(float), stream));
+      detail::copy_phase1_video_carry(d_prev_x.ptr, d_clean.ptr, d_noise.ptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw,
+                                      k_src_t, k_pin, false, k_carry_sigma, stream);
+
+      const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, d_step_noise.ptr, k_v_floats, k_v_floats};
+      d_x_in.poison_nan(stream);
+      detail::mask_input_at(req, lat, {1, 0, k_pika_sigmas[1], k_pika_sigmas[2]}, d_x.ptr, d_x_in.ptr, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      const std::vector<float> got_in = d_x_in.download();
+      double pin_max = 0.0, open_max = 0.0;
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = 0; t < k_win_t; ++t) {
+          for (int p = 0; p < k_hw; ++p) {
+            const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + p;
+            if (t >= k_pin.begin && t < k_pin.end) {
+              const std::size_t src_idx = (std::size_t(c) * k_win_t + (k_src_t + (t - k_pin.begin))) * k_hw + p;
+              pin_max = std::max(pin_max, std::abs(double(got_in[idx]) - double(h_prev_x[src_idx])));
+            } else {
+              open_max = std::max(open_max, std::abs(double(got_in[idx]) - double(h_cur_x[idx])));
+            }
+          }
+        }
+      }
+      check::require(pin_max == 0.0, "Mode B carry_sigma > 0 without base mask must match carried_x bit-exact");
+      check::require(open_max == 0.0, "Mode B open frames must match x bit-exact");
+    }
+
+    for (const Sampler sampler : {Sampler::lcm, Sampler::euler}) {
+      std::vector<float> h_base_mask(k_v_floats, 1.f);
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = k_pin.begin; t < k_pin.end; ++t) {
+          for (int y = 0; y < k_h; ++y) {
+            for (int x = 0; x < k_w; ++x) {
+              const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+              if (x < 2) h_base_mask[idx] = 0.f;
+              else if (x < 4) h_base_mask[idx] = 0.5f;
+            }
+          }
+        }
+      }
+      d_mask.upload(h_base_mask);
+      d_clean.upload(h_base_clean);
+      d_noise.upload(h_base_noise);
+      d_x.upload(h_cur_x);
+      d_den.upload(h_model_den);
+
+      detail::copy_phase1_video_carry(d_prev_x.ptr, d_clean.ptr, d_noise.ptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw,
+                                      k_src_t, k_pin, true, k_carry_sigma, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      const std::vector<float> merged_clean = d_clean.download();
+      const std::vector<float> merged_noise = d_noise.download();
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = k_pin.begin; t < k_pin.end; ++t) {
+          for (int y = 0; y < k_h; ++y) {
+            for (int x = 0; x < k_w; ++x) {
+              const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+              if (x < 4) {
+                check::require(merged_clean[idx] == h_base_clean[idx],
+                               "Mode C base-locked/feathered clean must match base.clean_video bit-exact");
+                check::require(merged_noise[idx] == h_base_noise[idx],
+                               "Mode C base-locked/feathered noise must match base.noise_video bit-exact");
+              } else {
+                const std::size_t src_idx =
+                    (std::size_t(c) * k_win_t + (k_src_t + (t - k_pin.begin))) * k_hw + std::size_t(y) * k_w + x;
+                check::require(merged_clean[idx] == h_prev_x[src_idx] && merged_noise[idx] == h_prev_x[src_idx],
+                               "Mode C carry-only clean and noise must match carried_x bit-exact");
+              }
+            }
+          }
+        }
+      }
+
+      std::vector<float> h_merged_mask = h_base_mask;
+      detail::stamp_phase1_video_mask(h_merged_mask.data(), k_win_t, k_hw, k_pin);
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = k_pin.begin; t < k_pin.end; ++t) {
+          for (int y = 0; y < k_h; ++y) {
+            for (int x = 0; x < k_w; ++x) {
+              const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+              const float want_m = (x >= 2 && x < 4) ? 0.5f : 0.f;
+              check::require(h_merged_mask[idx] == want_m,
+                             "Mode C merged mask stamps 0 only on open voxels and preserves feathered 0.5");
+            }
+          }
+        }
+      }
+      d_mask.upload(h_merged_mask);
+
+      Request req;
+      req.video_t = k_win_t;
+      req.video_h = k_h;
+      req.video_w = k_w;
+      req.visual_aug = k_visual_pin;
+      req.prefix_noise_aug = 0.15f;
+      req.carry_video = k_pin;
+      req.carry_sigma = k_carry_sigma;
+      req.sampler = sampler;
+      req.sigmas = k_pika_sigmas;
+      req.mask_video = h_base_mask;
+
+      const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, d_step_noise.ptr, k_v_floats, k_v_floats};
+      d_x_in.poison_nan(stream);
+      detail::mask_input_at(req, lat, {1, 0, k_pika_sigmas[1], k_pika_sigmas[2]}, d_x.ptr, d_x_in.ptr, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      const std::vector<float> got_in = d_x_in.download();
+      std::vector<float> base_got, carry_got, feather_got;
+      std::vector<double> base_want, carry_want, feather_want;
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = k_pin.begin; t < k_pin.end; ++t) {
+          for (int y = 0; y < k_h; ++y) {
+            for (int x = 0; x < k_w; ++x) {
+              const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+              const double inj =
+                  double(k_visual_pin) * double(h_base_clean[idx]) + (1.0 - double(k_visual_pin)) * double(h_base_noise[idx]);
+              if (x < 2) {
+                base_got.push_back(got_in[idx]);
+                base_want.push_back(inj);
+              } else if (x < 4) {
+                feather_got.push_back(got_in[idx]);
+                feather_want.push_back(0.5 * double(h_cur_x[idx]) + 0.5 * inj);
+              } else {
+                const std::size_t src_idx =
+                    (std::size_t(c) * k_win_t + (k_src_t + (t - k_pin.begin))) * k_hw + std::size_t(y) * k_w + x;
+                carry_got.push_back(got_in[idx]);
+                carry_want.push_back(double(h_prev_x[src_idx]));
+              }
+            }
+          }
+        }
+      }
+      check::require(test_gpu::compare_parity(base_got.data(), base_want.data(), base_got.size(), true).rel_l2 <= k_rel_l2_bar,
+                     "Mode C base-locked x_in matches visual_aug mix within rel_l2 <= 1e-6");
+      check::require(test_gpu::compare_parity(carry_got.data(), carry_want.data(), carry_got.size(), true).rel_l2 <= k_rel_l2_bar,
+                     "Mode C carry-only x_in matches carried_x within rel_l2 <= 1e-6");
+      check::require(test_gpu::compare_parity(feather_got.data(), feather_want.data(), feather_got.size(), true).rel_l2 <= k_rel_l2_bar,
+                     "Mode C feathered x_in matches 0.5 soft blend within rel_l2 <= 1e-6");
+
+      mask_output(req, lat, 1, d_den.ptr, stream);
+      const StepCoeffs coeffs = step_coeffs(sampler, k_pika_sigmas, 1, 12.f);
+      steps::linear(d_x.ptr, d_den.ptr, nullptr, nullptr, coeffs.c_eps != 0.f ? d_step_noise.ptr : nullptr, k_v_floats,
+                    coeffs, stream);
+      detail::restore_phase1_carry_x(d_x.ptr, d_clean.ptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw, k_pin, true, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      const std::vector<float> restored_x = d_x.download();
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = k_pin.begin; t < k_pin.end; ++t) {
+          for (int y = 0; y < k_h; ++y) {
+            for (int x = 0; x < k_w; ++x) {
+              const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+              if (x < 2) {
+                check::require(restored_x[idx] == h_base_clean[idx],
+                               "Mode C restore_phase1_carry_x preserves base-locked clean bit-exact");
+              } else if (x >= 4) {
+                const std::size_t src_idx =
+                    (std::size_t(c) * k_win_t + (k_src_t + (t - k_pin.begin))) * k_hw + std::size_t(y) * k_w + x;
+                check::require(restored_x[idx] == h_prev_x[src_idx],
+                               "Mode C restore_phase1_carry_x restores carry-only x bit-exact");
+              }
+            }
+          }
+        }
+      }
+    }
+
+    {
+      const PinSpan k_wide_pin{0, 7};
+      constexpr int k_stride = 5;
+      const std::vector<float> h_zeros(k_v_floats, 0.f);
+      DeviceBuf<float> d_w0_x(h_prev_x);
+      DeviceBuf<float> d_w1_x(h_cur_x), d_w1_clean(h_zeros), d_w1_den(h_model_den);
+      DeviceBuf<float> d_w2_clean(h_zeros);
+      std::vector<float> h_wide_mask(k_v_floats, 1.f);
+      detail::stamp_phase1_video_mask(h_wide_mask.data(), k_win_t, k_hw, k_wide_pin);
+      d_mask.upload(h_wide_mask);
+
+      detail::copy_phase1_video_carry(d_w0_x.ptr, d_w1_clean.ptr, nullptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw,
+                                      k_stride, k_wide_pin, false, k_carry_sigma, stream);
+      const StepCoeffs lcm_c = step_coeffs(Sampler::lcm, k_pika_sigmas, 1, 12.f);
+      steps::linear(d_w1_x.ptr, d_w1_den.ptr, nullptr, nullptr, d_step_noise.ptr, k_v_floats, lcm_c, stream);
+      detail::restore_phase1_carry_x(d_w1_x.ptr, d_w1_clean.ptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw, k_wide_pin,
+                                     false, stream);
+      detail::copy_phase1_video_carry(d_w1_x.ptr, d_w2_clean.ptr, nullptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw,
+                                      k_stride, k_wide_pin, false, k_carry_sigma, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      const std::vector<float> w2_clean = d_w2_clean.download();
+      double drift_max = 0.0;
+      for (int c = 0; c < latent_channels; ++c) {
+        for (int t = 0; t < 2; ++t) {
+          for (int p = 0; p < k_hw; ++p) {
+            const std::size_t w2_idx = (std::size_t(c) * k_win_t + t) * k_hw + p;
+            const std::size_t w0_idx = (std::size_t(c) * k_win_t + (2 * k_stride + t)) * k_hw + p;
+            drift_max = std::max(drift_max, std::abs(double(w2_clean[w2_idx]) - double(h_prev_x[w0_idx])));
+          }
+        }
+      }
+      check::require(drift_max == 0.0, "3-window carry_tokens > stride_t must carry W0 x into W2 with 0.0 drift");
+    }
+  }
+  vram.check_clean("h3_warmup_c_t_hw_carry");
+}
+
+void run_pin_with_base_mask_regression() {
+  constexpr int k_win_t = 12, k_h = 32, k_w = 32;
+  constexpr int k_hw = k_h * k_w;
+  constexpr std::size_t k_v_floats = std::size_t(latent_channels) * std::size_t(k_win_t) * std::size_t(k_hw);
+  const PinSpan k_pin{5, 7};
+  constexpr int k_src_t = 10;
+
+  test_gpu::Rng rng(0xBADC0FFEULL);
+  const std::vector<float> h_prev_den = test_gpu::rand_f32(rng, k_v_floats, 1.3, -0.2);
+  const std::vector<float> h_cur_x = test_gpu::rand_f32(rng, k_v_floats, 1.2, 0.1);
+  const std::vector<float> h_base_clean = test_gpu::rand_f32(rng, k_v_floats, 1.1, 0.4);
+  const std::vector<float> h_base_noise = test_gpu::rand_f32(rng, k_v_floats, 1.0, 0.0);
+
+  std::vector<float> h_base_mask(k_v_floats, 1.f);
+  for (int c = 0; c < latent_channels; ++c) {
+    for (int t = 0; t < k_win_t; ++t) {
+      for (int y = 0; y < k_h; ++y) {
+        for (int x = 0; x < k_w; ++x) {
+          const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+          if (t == 0 || (t >= k_pin.begin && t < k_pin.end && x < 16)) h_base_mask[idx] = 0.f;
+        }
+      }
+    }
+  }
+
+  test_gpu::VramScope vram;
+  {
+    const DeviceBuf<float> d_prev_den(h_prev_den), d_x(h_cur_x);
+    DeviceBuf<float> d_clean(h_base_clean), d_noise(h_base_noise), d_mask(h_base_mask);
+    DeviceBuf<float> d_x_in(k_v_floats), d_x_legacy(k_v_floats);
+    cudaStream_t stream = nullptr;
+
+    detail::copy_phase1_video_carry(d_prev_den.ptr, d_clean.ptr, d_noise.ptr, d_mask.ptr, d_x_in.ptr, k_win_t, k_hw,
+                                    k_src_t, k_pin, true, 0.f, stream);
+    std::vector<float> h_merged_mask = h_base_mask;
+    detail::stamp_phase1_video_mask(h_merged_mask.data(), k_win_t, k_hw, k_pin);
+    for (int c = 0; c < latent_channels; ++c)
+      for (int t = k_pin.begin; t < k_pin.end; ++t)
+        for (int p = 0; p < k_hw; ++p)
+          check::require(h_merged_mask[(std::size_t(c) * k_win_t + t) * k_hw + p] == 0.f,
+                         "pin+base_mask stamps 0.f across all pin_video open voxels");
+    d_mask.upload(h_merged_mask);
+
+    Request req;
+    req.video_t = k_win_t;
+    req.video_h = k_h;
+    req.video_w = k_w;
+    req.visual_aug = k_visual_pin;
+    req.prefix_noise_aug = 0.f;
+    req.carry_video = k_pin;
+    req.carry_sigma = 0.f;
+    req.sigmas = {1.0f, 0.8f, 0.4f, 0.0f};
+    req.mask_video = h_base_mask;
+
+    const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, nullptr, k_v_floats, k_v_floats};
+    detail::mask_input_at(req, lat, {1, 0, 0.8f, 0.4f}, d_x.ptr, d_x_in.ptr, stream);
+    steps::mask_input(d_x.ptr, d_noise.ptr, d_clean.ptr, d_mask.ptr, d_x_legacy.ptr, k_v_floats, k_v_floats,
+                      k_visual_pin, 1.f, stream, -1.f, steps::MaskPool{k_h, k_w, model::patch});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check::require(test_gpu::max_abs(d_x_in.download(), d_x_legacy.download()) == 0.0,
+                   "pin + base_mask with aug=0 must match legacy bit-exact");
+
+    std::vector<float> h_aug_noise = h_base_noise;
+    detail::fill_phase1_carry_noise(h_aug_noise.data(), h_base_mask, k_win_t, k_hw, k_pin, 9999ULL, 1);
+    double sum_a = 0.0, sum_b = 0.0, sum_aa = 0.0, sum_bb = 0.0, sum_ab = 0.0;
+    std::size_t carry_count = 0;
+    for (int c = 0; c < latent_channels; ++c) {
+      for (int t = 0; t < k_win_t; ++t) {
+        for (int y = 0; y < k_h; ++y) {
+          for (int x = 0; x < k_w; ++x) {
+            const std::size_t idx = (std::size_t(c) * k_win_t + t) * k_hw + std::size_t(y) * k_w + x;
+            const bool is_carry_only = t >= k_pin.begin && t < k_pin.end && x >= 16;
+            if (!is_carry_only) {
+              check::require(h_aug_noise[idx] == h_base_noise[idx],
+                             "pin + aug=0.15 carry noise must not perturb base-locked or non-carry voxels");
+            } else {
+              sum_a += h_aug_noise[idx];
+              sum_b += h_base_noise[idx];
+              sum_aa += double(h_aug_noise[idx]) * h_aug_noise[idx];
+              sum_bb += double(h_base_noise[idx]) * h_base_noise[idx];
+              sum_ab += double(h_aug_noise[idx]) * h_base_noise[idx];
+              ++carry_count;
+            }
+          }
+        }
+      }
+    }
+    check::require(carry_count >= 16384u, "pin+base_mask carry-only sample size >= 16384");
+    const double n = double(carry_count);
+    const double ma = sum_a / n, mb = sum_b / n;
+    const double corr = (sum_ab / n - ma * mb) / std::sqrt((sum_aa / n - ma * ma) * (sum_bb / n - mb * mb));
+    check::require(std::abs(corr) < 0.05, "pin + aug=0.15 carry noise uncorrelated with base.noise_video (|corr| < 0.05)");
+  }
+  vram.check_clean("h3_pin_with_base_mask_regression");
+}
+
 }
 
 int main() {
-  return test_gpu::run("h3_prefix_noise_aug", [] { run_prefix_noise_aug_gpu_oracle(); });
+  return test_gpu::run("h3_prefix_noise_aug", [] {
+    run_prefix_noise_aug_gpu_oracle();
+    run_warmup_c_t_hw_carry_and_mixed_mask_oracle();
+    run_pin_with_base_mask_regression();
+  });
 }

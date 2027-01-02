@@ -627,6 +627,167 @@ void test_derived_auto_candidates() {
           "empty auto_candidates respects stride_tokens phase alignment (47 = 2 + 9*5)");
 }
 
+void test_sigma_aware_warmup_schedule_and_pin_sigma() {
+  const win::Quantum h3_q = make_h3_quantum();
+  const win::Quantum m2_q = make_magi2_quantum(12.5);
+  auto shifted_ts = [](int steps, float shift) {
+    std::vector<float> sigmas(static_cast<std::size_t>(steps) + 1u, 0.f);
+    for (int i = 0; i < steps; ++i) {
+      const float t = 1.f - static_cast<float>(i) / static_cast<float>(steps);
+      sigmas[static_cast<std::size_t>(i)] = (shift * t) / (1.f + (shift - 1.f) * t);
+    }
+    return sigmas;
+  };
+
+  const std::vector<float> pika6 = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+  const std::vector<float> magi16 = shifted_ts(16, 7.0f);
+  const std::vector<float> magi6_dmd2 = shifted_ts(6, 7.0f);
+  const std::vector<float> base25 = shifted_ts(25, 12.0f);
+  const std::vector<float> linear6 = {1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.0f};
+  const std::vector<float> anyflow4 = {1.0f, 0.92f, 0.80f, 0.60f, 0.0f};
+
+  const win::Blend warm_auto{win::BlendMode::warmup, -1, 0};
+  require(win::resolve_schedule(warm_auto, h3_q, 6, true, pika6) == win::Schedule{5, 2},
+          "Pika 6-step auto warmup picks k=5 (sigma=0.333 <= 0.50)");
+  require(win::resolve_schedule(warm_auto, m2_q, 16, false, magi16) == win::Schedule{14, 1},
+          "MAGI-2 16-step shift=7 auto warmup picks k=14 (sigma=0.50)");
+  require(win::resolve_schedule(warm_auto, m2_q, 6, false, magi6_dmd2) == win::Schedule{5, 1},
+          "MAGI-2 6-step DMD2 auto warmup clamps to steps-1=5");
+  require(win::resolve_schedule(warm_auto, h3_q, 25, false, base25) == win::Schedule{24, 2},
+          "Base H3 25-step shift=12 auto warmup picks k=24");
+  require(win::resolve_schedule(warm_auto, h3_q, 6, false, linear6) == win::Schedule{3, 2},
+          "Linear 6-step auto warmup picks k=3 (sigma=0.40)");
+  require(win::resolve_schedule(warm_auto, h3_q, 4, false, anyflow4) == win::Schedule{3, 2},
+          "AnyFlow 4-step high-sigma auto warmup clamps to steps-1=3");
+
+  require(win::resolve_schedule({win::BlendMode::warmup, 4, 5}, h3_q, 6, true, pika6) == win::Schedule{4, 2},
+          "Explicit warmup:4:5 preserved despite sigmas");
+  require(win::resolve_schedule({win::BlendMode::warmup, 10, 5}, h3_q, 6, true, pika6) == win::Schedule{6, 2},
+          "Explicit warmup:10:5 clamps to steps=6");
+  require(win::resolve_schedule(warm_auto, h3_q, 6, true) == win::Schedule{4, 2},
+          "Empty sigmas preserves legacy 2/3 auto_k fallback");
+
+  const std::vector<float> exact_half = {1.0f, 0.50f, 0.20f, 0.0f};
+  const std::vector<float> low_denoise = {0.40f, 0.20f, 0.0f};
+  const std::vector<float> one_step = {1.0f, 0.0f};
+  const std::vector<float> zero_step = {0.0f};
+  const std::vector<float> plateau = {1.0f, 0.50f, 0.50f, 0.0f};
+  require(win::resolve_schedule(warm_auto, h3_q, 3, false, exact_half) == win::Schedule{1, 2},
+          "Exact boundary sigma=0.50 selects k=1");
+  require(win::resolve_schedule(warm_auto, h3_q, 2, false, low_denoise) == win::Schedule{1, 2},
+          "Low-denoise sigma0=0.40 selects k=1");
+  require(win::resolve_schedule(warm_auto, h3_q, 1, false, one_step) == win::Schedule{1, 2},
+          "steps=1 resolves seq_steps=1");
+  require(win::resolve_schedule(warm_auto, h3_q, 0, false, zero_step) == win::Schedule{0, 2},
+          "steps=0 resolves seq_steps=0");
+  require(win::resolve_schedule(warm_auto, h3_q, 3, false, plateau) == win::Schedule{1, 2},
+          "Non-increasing plateau sigmas accepted");
+
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  auto expect_runtime_err = [](auto&& fn, std::string_view label) {
+    bool caught = false;
+    try {
+      fn();
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    require(caught, std::string(label));
+  };
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, -1, false, pika6); },
+                     "steps < 0 with non-empty sigmas throws runtime_error");
+  const std::vector<float> short_sigmas = {1.0f, 0.8f, 0.5f, 0.2f, 0.1f, 0.0f};
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 6, false, short_sigmas); },
+                     "sigmas.size() < steps + 1 throws runtime_error");
+  const std::vector<float> nan_sigmas = {1.0f, nan_f, 0.0f};
+  const std::vector<float> pos_inf_sigmas = {inf_f, 0.5f, 0.0f};
+  const std::vector<float> neg_inf_sigmas = {1.0f, -inf_f, 0.0f};
+  const std::vector<float> neg_sigmas = {1.0f, 0.5f, -0.01f};
+  const std::vector<float> gt1_sigmas = {1.01f, 0.5f, 0.0f};
+  const std::vector<float> inc_sigmas = {0.8f, 0.9f, 0.0f};
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, nan_sigmas); },
+                     "NaN sigma throws runtime_error");
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, pos_inf_sigmas); },
+                     "+Inf sigma throws runtime_error");
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, neg_inf_sigmas); },
+                     "-Inf sigma throws runtime_error");
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, neg_sigmas); },
+                     "negative sigma throws runtime_error");
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, gt1_sigmas); },
+                     "sigma > 1 throws runtime_error");
+  expect_runtime_err([&] { (void)win::resolve_schedule(warm_auto, h3_q, 2, false, inc_sigmas); },
+                     "strictly increasing sigmas throws runtime_error");
+
+  require(win::carry_sigma(pika6, 0) == 0.f, "carry_sigma(seq=0) == 0");
+  require(win::carry_sigma(pika6, 6) == 0.f, "carry_sigma(seq=steps) == 0");
+  require(win::carry_sigma(pika6, 4) == 0.571429f, "carry_sigma(seq=4) == sigmas[4]");
+  require(win::carry_sigma(pika6, 5) == 0.333333f, "carry_sigma(seq=5) == sigmas[5]");
+  require(win::carry_sigma({}, 2) == 0.f && win::carry_sigma(one_step, 1) == 0.f,
+          "carry_sigma handles empty/full bounds");
+
+  require(!win::needs_carry_prefix_aug(0, 0.f, 0.1f), "needs_carry_prefix_aug false when seq_steps == 0");
+  require(!win::needs_carry_prefix_aug(4, 0.333f, 0.1f), "needs_carry_prefix_aug false when carry_sigma > 0");
+  require(!win::needs_carry_prefix_aug(6, 0.f, 0.f), "needs_carry_prefix_aug false when aug == 0");
+  require(win::needs_carry_prefix_aug(6, 0.f, 0.1f), "needs_carry_prefix_aug true for pin + aug > 0");
+  require(!win::needs_carry_prefix_aug(6, 0.f, nan_f), "needs_carry_prefix_aug false for NaN aug");
+
+  for (const float carry : {0.f, 0.333333f, 0.571429f, 0.8f}) {
+    for (const float aug : {0.f, 0.05f, 0.15f}) {
+      for (const float sigma_v : {1.0f, 0.8f, 0.5f, 0.333333f, 0.1f, 0.02f, 5e-4f, 0.0f}) {
+        const float ps = win::pin_sigma(carry, aug, sigma_v);
+        const float t_v = 1.f - std::max(sigma_v, 1e-6f);
+        const float t_carry = win::pinned_video_timestep(ps, sigma_v, 0.999f);
+        require(std::isfinite(ps) && ps >= 0.f && ps <= std::max(0.f, sigma_v), "pin_sigma bounded by [0, sigma_v]");
+        require(std::isfinite(t_carry) && t_carry >= t_v, "t_carry >= t_v for all finite sigma_v");
+        if (carry > 0.f) {
+          require(ps == std::min(carry, sigma_v), "carry_sigma > 0 ignores prefix_noise_aug");
+        }
+      }
+    }
+  }
+  require(win::pin_sigma(nan_f, 0.1f, 0.8f) == 0.1f, "pin_sigma ignores NaN carry");
+  require(win::pin_sigma(inf_f, 0.1f, 0.8f) == 0.1f, "pin_sigma ignores +Inf carry");
+  require(win::pin_sigma(0.3f, 0.1f, nan_f) == 0.f, "pin_sigma guards NaN step_sigma");
+  require(win::pin_sigma(0.3f, 0.1f, -inf_f) == 0.f, "pin_sigma guards -Inf step_sigma");
+  require(win::pinned_video_timestep(win::pin_sigma(0.3f, 0.1f, inf_f), inf_f, 0.999f) == 0.999f,
+          "pinned_video_timestep guards +Inf sigma_v");
+
+  for (const std::size_t len : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{16385}}) {
+    std::vector<float> a(len, -999.f);
+    std::vector<float> a_rep(len, 999.f);
+    std::vector<float> b(len, 0.f);
+    win::fill_carry_noise(a, 12345ULL, 1);
+    win::fill_carry_noise(a_rep, 12345ULL, 1);
+    win::fill_carry_noise(b, 12345ULL, 2);
+    for (std::size_t i = 0; i < len; ++i) {
+      require(std::isfinite(a[i]) && std::isfinite(b[i]), "fill_carry_noise produces finite samples");
+      require(a[i] == a_rep[i], "fill_carry_noise is bit-exact repeatable");
+    }
+    if (len >= 16384u) {
+      double sum_a = 0.0, sum_b = 0.0, sum_aa = 0.0, sum_bb = 0.0, sum_ab = 0.0;
+      bool any_diff = false;
+      for (std::size_t i = 0; i < len; ++i) {
+        sum_a += a[i];
+        sum_b += b[i];
+        sum_aa += double(a[i]) * a[i];
+        sum_bb += double(b[i]) * b[i];
+        sum_ab += double(a[i]) * b[i];
+        if (a[i] != b[i]) any_diff = true;
+      }
+      const double n = static_cast<double>(len);
+      const double mean_a = sum_a / n, mean_b = sum_b / n;
+      const double var_a = sum_aa / n - mean_a * mean_a;
+      const double var_b = sum_bb / n - mean_b * mean_b;
+      const double cov = sum_ab / n - mean_a * mean_b;
+      const double corr = cov / std::sqrt(var_a * var_b);
+      require(any_diff, "fill_carry_noise differs across window_index 1 vs 2");
+      require(std::abs(mean_a) < 0.05 && std::abs(std::sqrt(var_a) - 1.0) < 0.05,
+              "fill_carry_noise matches N(0, 1) moments");
+      require(std::abs(corr) < 0.05, "fill_carry_noise window_index 1 vs 2 uncorrelated (|corr| < 0.05)");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -638,5 +799,6 @@ int main() {
     test_latent_oracles();
     test_options_masks_and_prompts();
     test_unhappy_path_guards();
+    test_sigma_aware_warmup_schedule_and_pin_sigma();
   });
 }

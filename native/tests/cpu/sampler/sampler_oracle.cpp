@@ -389,6 +389,7 @@ void check_guards_and_interactions() {
   engine::WindowPlan win;
   win.window_t = 22;
   win.windows.resize(2);
+  static constexpr std::array<float, 7> k_sigmas6{1.0f, 0.9f, 0.8f, 0.6f, 0.4f, 0.2f, 0.0f};
   for (const engine::WindowBlendMode m : {engine::WindowBlendMode::auto_, engine::WindowBlendMode::average,
                                           engine::WindowBlendMode::pin, engine::WindowBlendMode::warmup}) {
     const std::string err = check::error_of([&] {
@@ -396,7 +397,7 @@ void check_guards_and_interactions() {
                                   {.audio_mode = engine::AudioMode::generate,
                                    .sampler = Sampler::res_2s,
                                    .window_blend = {m, m == engine::WindowBlendMode::warmup ? 3 : 0, 0},
-                                   .steps = 6});
+                                   .sigmas = k_sigmas6});
     });
     check::require(err.empty(), "res_2s must be allowed on all window_blend modes, got: " + err);
   }

@@ -423,6 +423,162 @@ void test_request_roundtrip_and_legacy() {
   }
 }
 
+void test_warmup_mixed_mask_phase2_and_compat() {
+  SyntheticFixture fx = make_fixture(56, false, false, false);
+  fx.in.seed = 0x123456789ABCDEF0ULL;
+  fx.settings.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+  fx.settings.prefix_noise_aug = 0.15f;
+
+  const engine::Geometry g = engine::geometry(fx.in, fx.settings);
+  const engine::WindowPlan wp = engine::plan_windows(g.video_t, g.audio_t, 0, 39, 17);
+  require(wp.is_windowed() && wp.windows.size() >= 2u, "56f clip splits into >= 2 windows");
+
+  engine::WindowPackContext wctx = engine::pack_windows(fx.enc, fx.in, fx.settings, wp, false);
+  model::Request& base = wctx.base_request;
+  require(base.seed == 0x123456789ABCDEF0ULL, "pack_windows propagates seed into base_request");
+
+  const int h = base.video_h, w = base.video_w;
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  const std::size_t total_v = std::size_t(model::latent_channels) * std::size_t(base.video_t) * hw;
+  base.mask_video.assign(total_v, 1.f);
+  base.clean_video.assign(total_v, 0.25f);
+  const int win1_beg = wp.windows[1].video_begin;
+  for (int c = 0; c < model::latent_channels; ++c) {
+    for (int t = 0; t < base.video_t; ++t) {
+      float* frame = base.mask_video.data() + (std::size_t(c) * base.video_t + t) * hw;
+      if (t == 0) {
+        std::fill_n(frame, hw, 0.f);
+      } else if (t == win1_beg + 5 || t == win1_beg + 6) {
+        for (int y = 0; y < h; ++y) {
+          for (int x = 0; x < w; ++x) {
+            if (x < 4) frame[std::size_t(y) * w + x] = 0.f;
+            else if (x < 8) frame[std::size_t(y) * w + x] = 0.5f;
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<model::ContextWindow> wins(wctx.windows.size());
+  for (std::size_t i = 0; i < wctx.windows.size(); ++i) {
+    wins[i].layout = wctx.windows[i].layout;
+    wins[i].cond_video = wctx.windows[i].cond_video;
+    wins[i].cond_audio = wctx.windows[i].cond_audio;
+    wins[i].video_begin = wp.windows[i].video_begin;
+    wins[i].video_len = wp.windows[i].video_len;
+    wins[i].audio_begin = wp.windows[i].audio_begin;
+    wins[i].audio_len = wp.windows[i].audio_len;
+    wins[i].video_weights = wp.windows[i].video_weights;
+    wins[i].audio_weights = wp.windows[i].audio_weights;
+  }
+  wins[1].pin_video = {5, 7};
+  wins[1].pin_audio = {0, 8};
+
+  const int seq_steps = 4;
+  const float want_carry_sigma = window::carry_sigma(base.sigmas, seq_steps);
+  require(want_carry_sigma == 0.571429f, "warmup:4 carry_sigma == sigmas[4]");
+
+  const model::Request sized = model::make_window_request(base, wins, seq_steps);
+  require(sized.carry_sigma == want_carry_sigma, "make_window_request sets carry_sigma for warmup");
+  require(sized.seed == base.seed, "make_window_request propagates seed");
+  require(sized.force_video_head_t && sized.min_timesteps >= 4, "make_window_request sizes mixed base+carry timesteps");
+
+  model::Request w1_p1 = model::make_window_request(base, wins[1]);
+  require(w1_p1.carry_sigma == 0.f && w1_p1.carry_video == window::PinSpan{5, 7},
+          "single-window make_window_request uses full steps (carry_sigma == 0) and preserves carry_video");
+  w1_p1.carry_sigma = want_carry_sigma;
+  const int ph = h / 2, pw = w / 2;
+  const int patches_per_frame = ph * pw;
+  const int v_first = w1_p1.layout.engine_row[find_segment(w1_p1.layout, layout::Kind::video).begin];
+  const int a_first = w1_p1.layout.engine_row[find_segment(w1_p1.layout, layout::Kind::audio).begin];
+  const int ref_first = w1_p1.layout.engine_row[find_segment(w1_p1.layout, layout::Kind::ref_img).begin];
+
+  const float sigma_step = 0.923077f;
+  const float t_v = 1.f - sigma_step;
+  const float want_t_carry = window::pinned_video_timestep(want_carry_sigma, sigma_step, model::k_visual_pin);
+  const model::Modulation m_p1 = model::assign_modulation(w1_p1, sigma_step);
+  const int f5_base = v_first + 5 * patches_per_frame;
+  require(range_timestep_for(m_p1, f5_base + 0) == model::k_visual_pin,
+          "mixed warmup: base-locked patch (m=0) gets 0.999f (ignoring prefix_noise_aug)");
+  const float t_feather = range_timestep_for(m_p1, f5_base + 2);
+  require(t_feather > t_v && t_feather < model::k_visual_pin && t_feather != want_t_carry,
+          "mixed warmup: feathered patch (m=0.5) preserves soft-mask interpolation");
+  require(range_timestep_for(m_p1, f5_base + 4) == want_t_carry,
+          "mixed warmup: carry-only open patch (m=1 in pin_video) gets honest t_carry = 1 - carry_sigma");
+  require(range_timestep_for(m_p1, v_first + 0) == t_v, "mixed warmup: open non-carry frame gets t_v");
+  require(range_timestep_for(m_p1, a_first + 0) == 1.0f, "mixed warmup: pinned audio gets k_audio_pin=1.0f");
+  require(range_timestep_for(m_p1, ref_first) == model::k_visual_pin, "mixed warmup: ref_img stays 0.999f");
+
+  model::Request w1_p2 = w1_p1;
+  w1_p2.carry_video = {};
+  w1_p2.carry_sigma = 0.f;
+  w1_p2.mask_audio.clear();
+  model::Request w1_unpinned = model::make_window_request(base, wins, 0);
+  w1_unpinned.layout = w1_p2.layout;
+  w1_unpinned.mask_video = w1_p2.mask_video;
+  w1_unpinned.mask_audio.clear();
+  const model::Modulation m_p2 = model::assign_modulation(w1_p2, 0.333333f);
+  const model::Modulation m_unpin = model::assign_modulation(w1_unpinned, 0.333333f);
+  require(m_p2.timesteps == m_unpin.timesteps && m_p2.video_head_t == m_unpin.video_head_t &&
+              m_p2.row_mod == m_unpin.row_mod,
+          "Phase-2 reset clears carry_video & carry_sigma matching unpinned modulation bit-exact");
+
+  engine::PackSettings ps_denoise = fx.settings;
+  ps_denoise.denoise = 0.6f;
+  const std::vector<float> sig_denoise = engine::effective_sigmas(ps_denoise);
+  require(sig_denoise.size() >= 2u && sig_denoise.front() <= 0.6f + 1e-6f,
+          "effective_sigmas applies denoise < 1");
+  engine::PackSettings ps_resume = fx.settings;
+  ps_resume.resume_step = 2;
+  const std::vector<float> sig_resume = engine::effective_sigmas(ps_resume);
+  require(sig_resume.size() == fx.settings.knots.size() - 2u && sig_resume.front() == fx.settings.knots[2],
+          "effective_sigmas applies resume_step");
+  engine::PackSettings ps_bad_resume = fx.settings;
+  ps_bad_resume.resume_step = int(fx.settings.knots.size()) - 1;
+  require(!error_of([&] { (void)engine::effective_sigmas(ps_bad_resume); }).empty(),
+          "effective_sigmas rejects resume_step >= total steps");
+
+  const std::string err_dpm = error_of([&] {
+    engine::check_render_compat(g, wp,
+                                {.audio_mode = engine::AudioMode::generate,
+                                 .sampler = model::Sampler::dpmpp_2m,
+                                 .window_blend = {engine::WindowBlendMode::warmup, -1, 0},
+                                 .sigmas = sig_resume});
+  });
+  require(err_dpm.find("blended windowing") != std::string::npos,
+          "check_render_compat rejects multistep sampler on sigma-aware warmup tail");
+  const std::string err_res2s = error_of([&] {
+    engine::check_render_compat(g, wp,
+                                {.audio_mode = engine::AudioMode::generate,
+                                 .sampler = model::Sampler::res_2s,
+                                 .window_blend = {engine::WindowBlendMode::warmup, -1, 0},
+                                 .sigmas = sig_denoise});
+  });
+  require(err_res2s.empty(), "check_render_compat allows 0-history sampler with effective_sigmas");
+
+  TempDir tmp("req_seed");
+  const fs::path seed_path = tmp.dir / "with_seed.safetensors";
+  model::Request r_seed = engine::pack(fx.enc, fx.in, fx.settings);
+  require(r_seed.seed == 0x123456789ABCDEF0ULL, "pack populates request.seed");
+  engine::request::write(r_seed, seed_path);
+  {
+    const Safetensors st(seed_path);
+    require(st.has("seed"), "non-zero seed serialized in request safetensors");
+  }
+  const model::Request r_seed_read = engine::request::read(seed_path);
+  require(r_seed_read.seed == 0x123456789ABCDEF0ULL, "request::read round-trips 64-bit seed bit-exact");
+
+  const fs::path no_seed_path = tmp.dir / "no_seed.safetensors";
+  r_seed.seed = 0;
+  engine::request::write(r_seed, no_seed_path);
+  {
+    const Safetensors st(no_seed_path);
+    require(!st.has("seed"), "seed == 0 omitted from request safetensors");
+  }
+  const model::Request r_no_seed_read = engine::request::read(no_seed_path);
+  require(r_no_seed_read.seed == 0ULL, "legacy request without seed defaults to 0");
+}
+
 }
 
 int main() {
@@ -434,5 +590,6 @@ int main() {
     test_options_and_canvas_guards();
     test_upscale_two_stage_reset();
     test_request_roundtrip_and_legacy();
+    test_warmup_mixed_mask_phase2_and_compat();
   });
 }

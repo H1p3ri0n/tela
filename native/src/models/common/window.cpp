@@ -5,11 +5,13 @@
 #include "core/parse.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -53,6 +55,41 @@ Span build_span(const Quantum& q, int start_t, int win_t, int win_audio, int win
       .video_weights = pyramid_weights(win_t, is_first, is_last),
       .audio_weights = pyramid_weights(win_audio, is_first, is_last),
   };
+}
+
+constexpr std::uint32_t k_carry_noise_stream_tag = 0x5741524Du;
+
+std::array<std::uint32_t, 4> philox4x32_10(std::uint64_t counter, std::uint32_t stream_tag, std::uint32_t window_tag,
+                                           std::uint64_t seed) noexcept {
+  std::array<std::uint32_t, 4> state = {
+      static_cast<std::uint32_t>(counter),
+      static_cast<std::uint32_t>(counter >> 32),
+      stream_tag,
+      window_tag,
+  };
+  std::uint32_t key0 = static_cast<std::uint32_t>(seed);
+  std::uint32_t key1 = static_cast<std::uint32_t>(seed >> 32);
+  for (int round = 0; round < 10; ++round) {
+    const std::uint64_t prod0 = std::uint64_t{0xD2511F53u} * state[0];
+    const std::uint64_t prod1 = std::uint64_t{0xCD9E8D57u} * state[2];
+    state = {
+        static_cast<std::uint32_t>(prod1 >> 32) ^ state[1] ^ key0,
+        static_cast<std::uint32_t>(prod1),
+        static_cast<std::uint32_t>(prod0 >> 32) ^ state[3] ^ key1,
+        static_cast<std::uint32_t>(prod0),
+    };
+    key0 += 0x9E3779B9u;
+    key1 += 0xBB67AE85u;
+  }
+  return state;
+}
+
+void box_muller_pair(std::uint32_t radius_word, std::uint32_t angle_word, float* out) noexcept {
+  const float uniform = std::max(1e-7f, (static_cast<float>(radius_word >> 9) + 0.5f) * 0x1p-23f);
+  const float angle = static_cast<float>(angle_word >> 8) * 0x1p-24f * 2.f * std::numbers::pi_v<float>;
+  const float radius = std::sqrt(-2.f * std::log(uniform));
+  out[0] = radius * std::cos(angle);
+  out[1] = radius * std::sin(angle);
 }
 
 }  // namespace
@@ -245,14 +282,36 @@ std::uint64_t parse_scope_mask(std::string_view key, std::string_view full_raw, 
   }
 }
 
-Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps, bool has_guide) {
+Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps, bool has_guide,
+                          std::span<const float> sigmas) {
   quantum.validate();
+  if (!sigmas.empty()) {
+    if (steps < 0) throw std::runtime_error("window: steps must be non-negative");
+    if (sigmas.size() < static_cast<std::size_t>(steps) + 1u)
+      throw std::runtime_error("window: sigmas must have at least steps + 1 entries");
+    for (std::size_t i = 0; i < sigmas.size(); ++i) {
+      const float sigma = sigmas[i];
+      if (!(std::isfinite(sigma) && sigma >= 0.f && sigma <= 1.f))
+        throw std::runtime_error("window: sigmas must be finite and in [0, 1]");
+      if (i > 0u && sigma > sigmas[i - 1u])
+        throw std::runtime_error("window: sigmas must be non-increasing");
+    }
+  }
   const int safe_steps = std::max(0, steps);
   switch (blend.mode) {
     case BlendMode::average: return {0, 0};
     case BlendMode::pin: return {safe_steps, blend.carry_frames > 0 ? quantum.snap_carry_tokens(blend.carry_frames) : 0};
     case BlendMode::warmup: {
-      const int auto_k = safe_steps <= 1 ? safe_steps : (safe_steps - std::max(1, safe_steps / 3));
+      int auto_k = safe_steps <= 1 ? safe_steps : (safe_steps - std::max(1, safe_steps / 3));
+      if (blend.seq_steps <= 0 && !sigmas.empty() && safe_steps > 1) {
+        auto_k = safe_steps - 1;
+        for (int candidate = 1; candidate < safe_steps; ++candidate) {
+          if (sigmas[static_cast<std::size_t>(candidate)] <= k_warmup_target_sigma) {
+            auto_k = candidate;
+            break;
+          }
+        }
+      }
       const int k = blend.seq_steps > 0 ? std::min(blend.seq_steps, safe_steps) : auto_k;
       const int carry_f = blend.carry_frames > 0 ? blend.carry_frames : quantum.base_frames;
       return {k, quantum.snap_carry_tokens(carry_f)};
@@ -260,6 +319,17 @@ Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps,
     case BlendMode::auto_: return has_guide ? Schedule{0, 0} : Schedule{safe_steps, 0};
   }
   return {0, 0};
+}
+
+void fill_carry_noise(std::span<float> dst, std::uint64_t seed, int window_index) {
+  const std::uint32_t window_tag = static_cast<std::uint32_t>(window_index);
+  for (std::size_t i = 0; i < dst.size(); i += 4u) {
+    const std::array<std::uint32_t, 4> words = philox4x32_10(i / 4u, k_carry_noise_stream_tag, window_tag, seed);
+    float samples[4];
+    box_muller_pair(words[0], words[1], samples);
+    box_muller_pair(words[2], words[3], samples + 2);
+    for (std::size_t j = 0; j < 4u && i + j < dst.size(); ++j) dst[i + j] = samples[j];
+  }
 }
 
 std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {

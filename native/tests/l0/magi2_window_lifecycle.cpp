@@ -381,6 +381,505 @@ void test_multi_segment_decode_oracle(const fs::path& scratch) {
   }
 }
 
+void test_2window_warmup_honest_carry_fp64_oracle(const fs::path& dit_ckpt, const Config& cfg,
+                                                  const gpu::Profile& prof, cudaStream_t stream) {
+  Dit dit;
+  WeightLoadOptions lo{};
+  lo.device = 0;
+  dit.load(dit_ckpt, lo, prof, stream);
+
+  const int lat_t = 13;
+  const int lat_h = 2;
+  const int lat_w = 2;
+  const int hw = lat_h * lat_w;
+  const window::Quantum q = window_quantum(12.5);
+  const int n_audio = q.audio_ticks(lat_t);
+  const window::Plan plan = window::plan(q, lat_t, n_audio, 0, 33, 0);
+  require(plan.windows.size() == 2u && plan.window_t == 9, "warmup oracle expects 2 windows of 9 latents");
+
+  const std::size_t total_v = std::size_t(48) * std::size_t(lat_t) * std::size_t(hw);
+  const std::size_t total_a = std::size_t(n_audio) * 64u;
+  std::vector<float> init_v(total_v);
+  std::vector<float> init_a(total_a);
+  for (std::size_t i = 0; i < total_v; ++i) init_v[i] = det_val(4111, i, 0.5f);
+  for (std::size_t i = 0; i < total_a; ++i) init_a[i] = det_val(4222, i, 0.5f);
+
+  std::vector<__nv_bfloat16> txt(std::size_t(6) * std::size_t(cfg.text_in_channels));
+  for (std::size_t i = 0; i < txt.size(); ++i) txt[i] = __float2bfloat16(det_val(4333, i, 0.1f));
+  std::vector<WindowInputs> win_in(2);
+  for (int wi = 0; wi < 2; ++wi) {
+    win_in[static_cast<std::size_t>(wi)].text_feats = txt;
+    win_in[static_cast<std::size_t>(wi)].l_text = 6;
+  }
+
+  const Schedule sched = build_schedule(3, {}, 7.0f, 3.0f, 1.0f);
+  const window::Schedule win_sched =
+      window::resolve_schedule(window::Blend{window::BlendMode::warmup, 2, 5}, q, 3, false, sched.video_ts);
+  require(win_sched.seq_steps == 2 && win_sched.carry_tokens == 2, "warmup:2:5 resolves seq_steps=2, carry_tokens=2");
+  const std::vector<window::Pins> pins = window::plan_pins(plan, q, win_sched);
+
+  WindowedSamplingRequest wreq{};
+  wreq.dit = &dit;
+  wreq.cfg = &cfg;
+  wreq.plan = &plan;
+  wreq.quantum = &q;
+  wreq.win_sched = win_sched;
+  wreq.sched = sched;
+  wreq.lat_t = lat_t;
+  wreq.lat_h = lat_h;
+  wreq.lat_w = lat_w;
+  wreq.n_audio = n_audio;
+  wreq.fps = 12.5f;
+  wreq.shift = 7.0f;
+  wreq.audio_shift = 3.0f;
+  wreq.seed = 777ULL;
+  wreq.init_vid_noise = init_v;
+  wreq.init_aud_noise = init_a;
+  wreq.windows = win_in;
+
+  Arena step_arena;
+  Arena sampler_arena;
+  PinnedUploader stage("magi2_warmup_oracle_stage", PinnedUploader::k_min_slot_bytes);
+  const WindowedSamplingResult got = run_windowed_sampling(wreq, step_arena, sampler_arena, stage, {}, stream);
+
+  const int win_t = plan.window_t;
+  const int win_a = plan.windows[0].audio_len;
+  const int win_nv = win_t * hw;
+  const std::size_t win_ve = std::size_t(48) * std::size_t(win_nv);
+  const std::size_t win_ae = std::size_t(win_a) * 64u;
+  const ModalityPerm mp = build_modality_perm(win_nv, win_a, 6, 0, 0);
+  const auto coords = build_multimodal_coords({win_t, lat_h, lat_w}, 12.5, win_a, 6, {});
+
+  Arena ref_arena;
+  const std::size_t o_v = 0u;
+  const std::size_t o_vr = checked::round_up(win_ve * sizeof(float), 256u);
+  const std::size_t o_vvr = checked::add(o_vr, checked::round_up(win_ve * sizeof(float), 256u));
+  const std::size_t o_vv = checked::add(o_vvr, checked::round_up(win_ve * sizeof(float), 256u));
+  const std::size_t o_a = checked::add(o_vv, checked::round_up(win_ve * sizeof(float), 256u));
+  const std::size_t o_va = checked::add(o_a, checked::round_up(win_ae * sizeof(float), 256u));
+  const std::size_t o_txt = checked::add(o_va, checked::round_up(win_ae * sizeof(float), 256u));
+  const std::size_t o_crd = checked::add(o_txt, checked::round_up(txt.size() * sizeof(__nv_bfloat16), 256u));
+  const std::size_t o_rt = checked::add(o_crd, checked::round_up(coords.size() * sizeof(RopeCoord), 256u));
+  const std::size_t o_pm = checked::add(o_rt, checked::round_up(std::size_t(mp.total_rows) * sizeof(float), 256u));
+  const std::size_t o_ip = checked::add(o_pm, checked::round_up(mp.perm.size() * sizeof(std::int32_t), 256u));
+  ref_arena.resize(checked::add(o_ip, checked::round_up(mp.inv_perm.size() * sizeof(std::int32_t), 256u)));
+
+  auto* d_v = reinterpret_cast<float*>(ref_arena.at(o_v));
+  auto* d_vr = reinterpret_cast<float*>(ref_arena.at(o_vr));
+  auto* d_vvr = reinterpret_cast<float*>(ref_arena.at(o_vvr));
+  auto* d_vv = reinterpret_cast<float*>(ref_arena.at(o_vv));
+  auto* d_a = reinterpret_cast<float*>(ref_arena.at(o_a));
+  auto* d_va = reinterpret_cast<float*>(ref_arena.at(o_va));
+  auto* d_txt = reinterpret_cast<__nv_bfloat16*>(ref_arena.at(o_txt));
+  auto* d_crd = reinterpret_cast<float*>(ref_arena.at(o_crd));
+  auto* d_rt = reinterpret_cast<float*>(ref_arena.at(o_rt));
+  auto* d_pm = reinterpret_cast<std::int32_t*>(ref_arena.at(o_pm));
+  auto* d_ip = reinterpret_cast<std::int32_t*>(ref_arena.at(o_ip));
+
+  PinnedUploader stg("warmup_ref_stage");
+  stg.upload(d_txt, txt.data(), txt.size() * sizeof(__nv_bfloat16), stream);
+  stg.upload(d_crd, coords.data(), coords.size() * sizeof(RopeCoord), stream);
+  stg.upload(d_pm, mp.perm.data(), mp.perm.size() * sizeof(std::int32_t), stream);
+  stg.upload(d_ip, mp.inv_perm.data(), mp.inv_perm.size() * sizeof(std::int32_t), stream);
+
+  auto eval_ref = [&](const std::vector<float>& xv, const std::vector<float>& xa, float sv, float sa,
+                      window::PinSpan pin_v, window::PinSpan pin_a, float pin_sv, float pin_sa, int step_idx,
+                      std::vector<float>& vv, std::vector<float>& va) {
+    std::vector<float> rt(static_cast<std::size_t>(mp.total_rows), 0.0f);
+    for (int t = 0; t < win_t; ++t) {
+      const float rtv = (!pin_v.empty() && t >= pin_v.begin && t < pin_v.end) ? pin_sv : sv;
+      std::fill_n(rt.data() + static_cast<std::size_t>(t) * hw, hw, rtv);
+    }
+    for (int a = 0; a < win_a; ++a) {
+      rt[static_cast<std::size_t>(win_nv + a)] = (!pin_a.empty() && a >= pin_a.begin && a < pin_a.end) ? pin_sa : sa;
+    }
+    stg.upload(d_rt, rt.data(), rt.size() * sizeof(float), stream);
+    stg.upload(d_v, xv.data(), win_ve * sizeof(float), stream);
+    stg.upload(d_a, xa.data(), win_ae * sizeof(float), stream);
+    tela::magi2::ops::patchify_video(d_v, d_vr, 48, win_t, lat_h, lat_w, 48, stream);
+
+    ForwardInput fwd{};
+    fwd.video_rows_f32 = d_vr;
+    fwd.audio_rows_f32 = d_a;
+    fwd.text_rows_bf16 = d_txt;
+    fwd.coords_f32 = d_crd;
+    fwd.raw_t_f32 = d_rt;
+    fwd.perm = d_pm;
+    fwd.inv_perm = d_ip;
+    fwd.video_out_f32 = d_vvr;
+    fwd.audio_out_f32 = d_va;
+    fwd.total_rows = mp.total_rows;
+    fwd.valid_rows = mp.total_rows;
+    fwd.main_video_rows = win_nv;
+    fwd.main_audio_rows = win_a;
+    fwd.sizes = mp.sizes;
+    fwd.video_grid = {win_t, lat_h, lat_w};
+    fwd.fps_mode = 12;
+    fwd.sigma = sv;
+    fwd.step = step_idx;
+    fwd.steps = 3;
+    fwd.pin_video_begin = pin_v.begin;
+    fwd.pin_video_end = pin_v.end;
+    fwd.pin_audio_begin = pin_a.begin;
+    fwd.pin_audio_end = pin_a.end;
+    dit.forward(fwd, stream);
+    tela::magi2::ops::unpatchify_video(d_vvr, d_vv, 48, win_t, lat_h, lat_w, 48, stream);
+    stg.download(vv.data(), d_vv, win_ve * sizeof(float), stream);
+    stg.download(va.data(), d_va, win_ae * sizeof(float), stream);
+  };
+
+  auto run_oracle = [&](bool honest_sigma) {
+    const float cs_v = honest_sigma ? window::carry_sigma(sched.video_ts, 2) : 0.0f;
+    const float cs_a = honest_sigma ? window::carry_sigma(sched.audio_ts, 2) : 0.0f;
+    std::vector<double> x_v_g(init_v.begin(), init_v.end());
+    std::vector<double> x_a_g(init_a.begin(), init_a.end());
+    int owned_v = 0, owned_a = 0;
+
+    for (std::size_t wi = 0; wi < 2u; ++wi) {
+      const window::Span& sp = plan.windows[wi];
+      const window::PinSpan pv = pins[wi].video;
+      const window::PinSpan pa = pins[wi].audio;
+      std::vector<float> xv(win_ve), xa(win_ae), vv(win_ve), va(win_ae);
+      window::copy_span(init_v.data(), lat_t, sp.video_begin, xv.data(), win_t, 0, win_t, 48, hw,
+                        window::LatentLayout::c_t_hw);
+      window::copy_span(init_a.data(), n_audio, sp.audio_begin, xa.data(), win_a, 0, win_a, 64, 1,
+                        window::LatentLayout::t_c);
+
+      std::vector<float> clean_v(win_ve, 0.f), clean_a(win_ae, 0.f);
+      if (!pv.empty()) {
+        for (int c = 0; c < 48; ++c)
+          for (int k = 0; k < pv.len(); ++k)
+            for (int p = 0; p < hw; ++p) {
+              const float v = static_cast<float>(
+                  x_v_g[(std::size_t(c) * lat_t + (sp.video_begin + pv.begin + k)) * hw + p]);
+              const std::size_t dst_i = (std::size_t(c) * win_t + (pv.begin + k)) * hw + p;
+              clean_v[dst_i] = v;
+              xv[dst_i] = v;
+            }
+      }
+      if (!pa.empty()) {
+        for (int k = 0; k < pa.len(); ++k)
+          for (int c = 0; c < 64; ++c) {
+            const float v = static_cast<float>(x_a_g[std::size_t(sp.audio_begin + pa.begin + k) * 64u + c]);
+            const std::size_t dst_i = std::size_t(pa.begin + k) * 64u + c;
+            clean_a[dst_i] = v;
+            xa[dst_i] = v;
+          }
+      }
+
+      for (int s = 0; s < 2; ++s) {
+        const float sv = sched.video_ts[static_cast<std::size_t>(s)];
+        const float sa = sched.audio_ts[static_cast<std::size_t>(s)];
+        const float psv = window::pin_sigma(cs_v, 0.f, sv);
+        const float psa = window::pin_sigma(cs_a, 0.f, sa);
+        eval_ref(xv, xa, sv, sa, pv, pa, psv, psa, s, vv, va);
+        const model::StepCoeffs cv = model::step_coeffs(model::Sampler::euler, sched.video_ts, s, 7.0f);
+        const model::StepCoeffs ca = model::step_coeffs(model::Sampler::euler, sched.audio_ts, s, 3.0f);
+        for (int c = 0; c < 48; ++c)
+          for (int t = 0; t < win_t; ++t)
+            for (int p = 0; p < hw; ++p) {
+              const std::size_t idx = (std::size_t(c) * win_t + t) * hw + p;
+              if (!pv.empty() && t >= pv.begin && t < pv.end) {
+                xv[idx] = clean_v[idx];
+              } else {
+                const float x0 = xv[idx] - sv * vv[idx];
+                xv[idx] = cv.c_x * xv[idx] + cv.w0 * x0;
+              }
+            }
+        for (int a = 0; a < win_a; ++a)
+          for (int c = 0; c < 64; ++c) {
+            const std::size_t idx = std::size_t(a) * 64u + c;
+            if (!pa.empty() && a >= pa.begin && a < pa.end) {
+              xa[idx] = clean_a[idx];
+            } else {
+              const float x0 = xa[idx] - sa * va[idx];
+              xa[idx] = ca.c_x * xa[idx] + ca.w0 * x0;
+            }
+          }
+      }
+      const int commit_v = std::clamp(owned_v - sp.video_begin, 0, win_t);
+      for (int c = 0; c < 48; ++c)
+        for (int t = commit_v; t < win_t; ++t)
+          for (int p = 0; p < hw; ++p)
+            x_v_g[(std::size_t(c) * lat_t + (sp.video_begin + t)) * hw + p] =
+                xv[(std::size_t(c) * win_t + t) * hw + p];
+      const int commit_a = std::clamp(owned_a - sp.audio_begin, 0, win_a);
+      for (int a = commit_a; a < win_a; ++a)
+        for (int c = 0; c < 64; ++c)
+          x_a_g[std::size_t(sp.audio_begin + a) * 64u + c] = xa[std::size_t(a) * 64u + c];
+      owned_v = std::max(owned_v, sp.video_begin + win_t);
+      owned_a = std::max(owned_a, sp.audio_begin + win_a);
+    }
+
+    std::vector<double> acc_v(total_v, 0.0), acc_a(total_a, 0.0);
+    std::vector<double> wsum_v(static_cast<std::size_t>(lat_t), 0.0), wsum_a(static_cast<std::size_t>(n_audio), 0.0);
+    const float sv = sched.video_ts[2], sa = sched.audio_ts[2];
+    for (std::size_t wi = 0; wi < 2u; ++wi) {
+      const window::Span& sp = plan.windows[wi];
+      std::vector<float> xv(win_ve), xa(win_ae), vv(win_ve), va(win_ae);
+      for (int c = 0; c < 48; ++c)
+        for (int t = 0; t < win_t; ++t)
+          for (int p = 0; p < hw; ++p)
+            xv[(std::size_t(c) * win_t + t) * hw + p] =
+                static_cast<float>(x_v_g[(std::size_t(c) * lat_t + (sp.video_begin + t)) * hw + p]);
+      for (int a = 0; a < win_a; ++a)
+        for (int c = 0; c < 64; ++c)
+          xa[std::size_t(a) * 64u + c] = static_cast<float>(x_a_g[std::size_t(sp.audio_begin + a) * 64u + c]);
+      eval_ref(xv, xa, sv, sa, {}, {}, 0.f, 0.f, 2, vv, va);
+      for (int t = 0; t < win_t; ++t) {
+        const double w = sp.video_weights[static_cast<std::size_t>(t)];
+        wsum_v[static_cast<std::size_t>(sp.video_begin + t)] += w;
+        for (int c = 0; c < 48; ++c)
+          for (int p = 0; p < hw; ++p) {
+            const std::size_t src_i = (std::size_t(c) * win_t + t) * hw + p;
+            const std::size_t dst_i = (std::size_t(c) * lat_t + (sp.video_begin + t)) * hw + p;
+            acc_v[dst_i] += w * (double(xv[src_i]) - double(sv) * double(vv[src_i]));
+          }
+      }
+      for (int a = 0; a < win_a; ++a) {
+        const double w = sp.audio_weights[static_cast<std::size_t>(a)];
+        wsum_a[static_cast<std::size_t>(sp.audio_begin + a)] += w;
+        for (int c = 0; c < 64; ++c) {
+          const std::size_t src_i = std::size_t(a) * 64u + c;
+          const std::size_t dst_i = std::size_t(sp.audio_begin + a) * 64u + c;
+          acc_a[dst_i] += w * (double(xa[src_i]) - double(sa) * double(va[src_i]));
+        }
+      }
+    }
+    const model::StepCoeffs cv = model::step_coeffs(model::Sampler::euler, sched.video_ts, 2, 7.0f);
+    const model::StepCoeffs ca = model::step_coeffs(model::Sampler::euler, sched.audio_ts, 2, 3.0f);
+    for (int c = 0; c < 48; ++c)
+      for (int t = 0; t < lat_t; ++t)
+        for (int p = 0; p < hw; ++p) {
+          const std::size_t idx = (std::size_t(c) * lat_t + t) * hw + p;
+          x_v_g[idx] = double(cv.c_x) * x_v_g[idx] + double(cv.w0) * (acc_v[idx] / wsum_v[static_cast<std::size_t>(t)]);
+        }
+    for (int a = 0; a < n_audio; ++a)
+      for (int c = 0; c < 64; ++c) {
+        const std::size_t idx = std::size_t(a) * 64u + c;
+        x_a_g[idx] = double(ca.c_x) * x_a_g[idx] + double(ca.w0) * (acc_a[idx] / wsum_a[static_cast<std::size_t>(a)]);
+      }
+    return std::pair{std::move(x_v_g), std::move(x_a_g)};
+  };
+
+  const auto [ref_v, ref_a] = run_oracle(true);
+  const auto [bad_v, bad_a] = run_oracle(false);
+  const double v_rl2 = rel_l2(got.video, ref_v);
+  const double v_mabs = max_abs(got.video, ref_v);
+  const double a_rl2 = rel_l2(got.audio, ref_a);
+  const double a_mabs = max_abs(got.audio, ref_a);
+  std::printf("  [8a] warmup:2:5 honest-carry FP64 oracle: vid(rel_l2=%.2e, max_abs=%.2e) aud(rel_l2=%.2e, max_abs=%.2e) vs_bad(vid=%.2e, aud=%.2e)\n",
+              v_rl2, v_mabs, a_rl2, a_mabs, rel_l2(got.video, bad_v), rel_l2(got.audio, bad_a));
+  require(v_rl2 <= 1e-4 && v_mabs <= 1e-4, "warmup:2:5 honest-carry video FP64 oracle failed");
+  require(a_rl2 <= 1e-4 && a_mabs <= 1e-4, "warmup:2:5 honest-carry audio FP64 oracle failed");
+  require(rel_l2(got.video, bad_v) > 1e-4 || rel_l2(got.audio, bad_a) > 1e-4,
+          "honest-sigma warmup must diverge from dishonest raw_t=0 carry");
+
+  ref_arena.release();
+  step_arena.release();
+  sampler_arena.release();
+  dit.release_vram(stream);
+  dit.release_all();
+  gpu::sync_download(stream);
+}
+
+void test_warmup_edge_matrix(const fs::path& dit_ckpt, const Config& cfg, const gpu::Profile& prof,
+                             cudaStream_t stream) {
+  VramScope vram;
+  {
+    Dit dit;
+    WeightLoadOptions lo{};
+    lo.device = 0;
+    dit.load(dit_ckpt, lo, prof, stream);
+
+    const int lat_t = 13;
+    const int lat_h = 2;
+    const int lat_w = 2;
+    const int hw = lat_h * lat_w;
+    const window::Quantum q = window_quantum(12.5);
+    const int n_audio = q.audio_ticks(lat_t);
+    const window::Plan plan = window::plan(q, lat_t, n_audio, 0, 33, 0);
+    const std::size_t total_v = std::size_t(48) * std::size_t(lat_t) * std::size_t(hw);
+    const std::size_t total_a = std::size_t(n_audio) * 64u;
+
+    std::vector<float> init_v(total_v), init_a(total_a), clean_v(total_v), clean_a(total_a);
+    for (std::size_t i = 0; i < total_v; ++i) {
+      init_v[i] = det_val(5111, i, 0.5f);
+      clean_v[i] = det_val(5222, i, 0.7f);
+    }
+    for (std::size_t i = 0; i < total_a; ++i) {
+      init_a[i] = det_val(5333, i, 0.5f);
+      clean_a[i] = det_val(5444, i, 0.7f);
+    }
+
+    std::vector<__nv_bfloat16> txt(std::size_t(6) * std::size_t(cfg.text_in_channels));
+    for (std::size_t i = 0; i < txt.size(); ++i) txt[i] = __float2bfloat16(det_val(5555, i, 0.1f));
+    std::vector<WindowInputs> win_in(2);
+    for (int wi = 0; wi < 2; ++wi) {
+      win_in[static_cast<std::size_t>(wi)].text_feats = txt;
+      win_in[static_cast<std::size_t>(wi)].l_text = 6;
+    }
+
+    const Schedule sched = build_schedule(3, {}, 7.0f, 3.0f, 1.0f);
+    const window::Schedule ws_warm =
+        window::resolve_schedule(window::Blend{window::BlendMode::warmup, 2, 5}, q, 3, false, sched.video_ts);
+    const window::Schedule ws_pin =
+        window::resolve_schedule(window::Blend{window::BlendMode::pin, -1, 5}, q, 3, false, sched.video_ts);
+    const std::vector<window::Pins> pins = window::plan_pins(plan, q, ws_warm);
+
+    Arena step_arena, sampler_arena;
+    PinnedUploader stage("magi2_warmup_edge_stage", PinnedUploader::k_min_slot_bytes);
+
+    auto make_base_req = [&]() {
+      WindowedSamplingRequest r{};
+      r.dit = &dit;
+      r.cfg = &cfg;
+      r.plan = &plan;
+      r.quantum = &q;
+      r.win_sched = ws_warm;
+      r.sched = sched;
+      r.lat_t = lat_t;
+      r.lat_h = lat_h;
+      r.lat_w = lat_w;
+      r.n_audio = n_audio;
+      r.fps = 12.5f;
+      r.shift = 7.0f;
+      r.audio_shift = 3.0f;
+      r.seed = 888ULL;
+      r.init_vid_noise = init_v;
+      r.init_aud_noise = init_a;
+      r.windows = win_in;
+      return r;
+    };
+
+    {
+      WindowedSamplingRequest r0 = make_base_req();
+      r0.prefix_noise_aug = 0.0f;
+      const WindowedSamplingResult out0 = run_windowed_sampling(r0, step_arena, sampler_arena, stage, {}, stream);
+
+      WindowedSamplingRequest r15 = make_base_req();
+      r15.prefix_noise_aug = 0.15f;
+      const WindowedSamplingResult out15 = run_windowed_sampling(r15, step_arena, sampler_arena, stage, {}, stream);
+      require(max_abs(out15.video, to_f64(out0.video)) == 0.0 && max_abs(out15.audio, to_f64(out0.audio)) == 0.0,
+              "warmup + aug=0.15 must be bit-exact with warmup + aug=0.0");
+    }
+
+    {
+      const int overlap_frame = plan.windows[1].video_begin + pins[1].video.begin;
+      std::vector<std::uint8_t> pinned_frames(static_cast<std::size_t>(lat_t), 0u);
+      pinned_frames[static_cast<std::size_t>(overlap_frame)] = 1u;
+      std::vector<float> mask_v(total_v, 1.0f);
+      for (int c = 0; c < 48; ++c)
+        std::fill_n(mask_v.data() + (std::size_t(c) * lat_t + overlap_frame) * hw, hw, 0.0f);
+
+      WindowedSamplingRequest r_pin_ov = make_base_req();
+      r_pin_ov.clean_vid = clean_v;
+      r_pin_ov.mask_vid = mask_v;
+      r_pin_ov.pinned_lat_frames = pinned_frames;
+      const WindowedSamplingResult out = run_windowed_sampling(r_pin_ov, step_arena, sampler_arena, stage, {}, stream);
+      for (int c = 0; c < 48; ++c)
+        for (int p = 0; p < hw; ++p) {
+          const std::size_t idx = (std::size_t(c) * lat_t + overlap_frame) * hw + p;
+          require(out.video[idx] == clean_v[idx],
+                  "pinned_lat_frames overlapping pin_v must preserve clean_vid bit-exact");
+        }
+    }
+
+    {
+      WindowedSamplingRequest r_fa = make_base_req();
+      r_fa.has_forced_audio = true;
+      r_fa.clean_aud = clean_a;
+      const WindowedSamplingResult out = run_windowed_sampling(r_fa, step_arena, sampler_arena, stage, {}, stream);
+      require(max_abs(out.audio, to_f64(clean_a)) == 0.0,
+              "has_forced_audio with empty mask_aud must preserve clean_aud bit-exact");
+    }
+
+    {
+      const int locked_tick = plan.windows[1].audio_begin + pins[1].audio.begin;
+      std::vector<float> mask_a(total_a, 1.0f);
+      std::fill_n(mask_a.data() + std::size_t(locked_tick) * 64u, 64u, 0.0f);
+
+      WindowedSamplingRequest r_pa = make_base_req();
+      r_pa.clean_aud = clean_a;
+      r_pa.mask_aud = mask_a;
+      const WindowedSamplingResult out = run_windowed_sampling(r_pa, step_arena, sampler_arena, stage, {}, stream);
+      for (int c = 0; c < 64; ++c) {
+        const std::size_t idx = std::size_t(locked_tick) * 64u + c;
+        require(out.audio[idx] == clean_a[idx],
+                "partial mask_aud base-locked tick overlapping pin_a must preserve clean_aud bit-exact");
+      }
+      bool open_moved = false;
+      for (int c = 0; c < 64; ++c) {
+        const std::size_t open_idx = std::size_t(locked_tick + 1) * 64u + c;
+        if (out.audio[open_idx] != clean_a[open_idx]) open_moved = true;
+      }
+      require(open_moved, "partial mask_aud open carry ticks must denoise normally");
+    }
+
+    {
+      WindowedSamplingRequest r_p0 = make_base_req();
+      r_p0.win_sched = ws_pin;
+      r_p0.prefix_noise_aug = 0.0f;
+      const WindowedSamplingResult out_p0 = run_windowed_sampling(r_p0, step_arena, sampler_arena, stage, {}, stream);
+
+      WindowedSamplingRequest r_p15 = r_p0;
+      r_p15.prefix_noise_aug = 0.15f;
+      const WindowedSamplingResult out_a = run_windowed_sampling(r_p15, step_arena, sampler_arena, stage, {}, stream);
+      const WindowedSamplingResult out_b = run_windowed_sampling(r_p15, step_arena, sampler_arena, stage, {}, stream);
+      require(max_abs(out_a.video, to_f64(out_b.video)) == 0.0, "pin + aug=0.15 must be bit-exact deterministic");
+      require(max_abs(slice_video_t(out_a.video, lat_t, 0, 9, hw),
+                      to_f64(slice_video_t(out_p0.video, lat_t, 0, 9, hw))) == 0.0,
+              "pin + aug=0.15 must not perturb Window 0");
+      require(rel_l2(slice_video_t(out_a.video, lat_t, 9, lat_t - 9, hw),
+                     to_f64(slice_video_t(out_p0.video, lat_t, 9, lat_t - 9, hw))) > 1e-4,
+              "pin + aug=0.15 must perturb Window 1 via deterministic carry noise");
+    }
+
+    {
+      const window::Plan plan3 = window::plan_fixed(q, lat_t, n_audio, 0, 9, 28);
+      require(plan3.windows.size() == 3u && plan3.stride_t == 2, "3-window plan with stride_t=2");
+      const window::Schedule ws3 =
+          window::resolve_schedule(window::Blend{window::BlendMode::warmup, 2, 13}, q, 3, false, sched.video_ts);
+      require(ws3.carry_tokens == 4 && ws3.carry_tokens > plan3.stride_t, "carry_tokens > stride_t");
+      std::vector<WindowInputs> win3(3);
+      for (int wi = 0; wi < 3; ++wi) {
+        win3[static_cast<std::size_t>(wi)].text_feats = txt;
+        win3[static_cast<std::size_t>(wi)].l_text = 6;
+      }
+      WindowedSamplingRequest r3 = make_base_req();
+      r3.plan = &plan3;
+      r3.win_sched = ws3;
+      r3.windows = win3;
+      const WindowedSamplingResult out3 = run_windowed_sampling(r3, step_arena, sampler_arena, stage, {}, stream);
+      for (float v : out3.video) require(std::isfinite(v), "3-window carry_tokens > stride_t video finite");
+      for (float v : out3.audio) require(std::isfinite(v), "3-window carry_tokens > stride_t audio finite");
+    }
+
+    {
+      std::atomic<bool> cancel{false};
+      WindowedSamplingRequest r_cancel = make_base_req();
+      r_cancel.cancel_flag = &cancel;
+      bool cancelled = false;
+      auto cancel_on_step = [&](int, int, double) { cancel.store(true, std::memory_order_relaxed); };
+      try {
+        (void)run_windowed_sampling(r_cancel, step_arena, sampler_arena, stage, cancel_on_step, stream);
+      } catch (const std::runtime_error&) {
+        cancelled = true;
+      }
+      require(cancelled, "mid-Phase-1 cancel_flag abort must throw cleanly");
+    }
+
+    step_arena.release();
+    sampler_arena.release();
+    dit.release_vram(stream);
+    dit.release_all();
+    gpu::sync_download(stream);
+  }
+  vram.check_clean("magi2_warmup_edge_matrix");
+  cuda::memory_ledger().verify();
+  std::printf("  [8b] warmup edge matrix (pinned_lat, forced_audio, partial mask_aud, aug, 3-win carry>stride, cancel) ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -397,6 +896,8 @@ int main() {
     gpu::Stream stream = gpu::Stream::create(true);
 
     test_2window_fp64_oracle(dit_ckpt, cfg, prof, stream);
+    test_2window_warmup_honest_carry_fp64_oracle(dit_ckpt, cfg, prof, stream);
+    test_warmup_edge_matrix(dit_ckpt, cfg, prof, stream);
     test_multi_segment_decode_oracle(scratch);
 
     const engine::Family fam = models::magi2::family();
@@ -652,6 +1153,18 @@ int main() {
       require(diff_vs_single > 1e-4, "tight-budget auto-window must diverge from forced single-pass");
       std::printf("  [6] calibrated tight --vram-budget=%.1f MiB auto-window (2 renders): bit-exact, vs single rel_l2=%.3e\n",
                   static_cast<double>(calibrated_cap) / (1024.0 * 1024.0), diff_vs_single);
+
+      engine::Options o_tight_warm = base_opts;
+      o_tight_warm.steps = 3;
+      o_tight_warm.vram_budget_bytes = calibrated_cap + (std::size_t(16) << 20);
+      o_tight_warm.extra = {"fps=12.5", "seconds=4.0", "window-frames=0", "window-blend=warmup:2:5",
+                            "prefix-noise-aug=0.15"};
+      pipe->configure(o_tight_warm, prof, stream, nullptr, nullptr);
+      const engine::RenderResult rw1 = pipe->render(tight_in, stream, nullptr, nullptr);
+      const engine::RenderResult rw2 = pipe->render(tight_in, stream, nullptr, nullptr);
+      require(!rw1.latent.empty() && max_abs(rw2.latent, to_f64(rw1.latent)) == 0.0,
+              "2 consecutive tight-budget warmup renders deterministic");
+      std::printf("  [6b] tight-budget warmup (2 consecutive renders): bit-exact\n");
     }
 
     // [7] Issue #737 fail-closed enforcement: impossible 32 MiB cap, over-budget explicit --window-frames, & :w0 multi-shape.

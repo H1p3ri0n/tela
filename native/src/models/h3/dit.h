@@ -66,6 +66,9 @@ struct Request {
   std::vector<float> cond_audio;
   float visual_aug = 0, audio_aug = 0;
   float prefix_noise_aug = 0.f;
+  window::PinSpan carry_video{};
+  float carry_sigma = 0.f;
+  std::uint64_t seed = 0;
   std::vector<float> video;
   int video_t = 0, video_h = 0, video_w = 0;
   std::vector<float> audio;

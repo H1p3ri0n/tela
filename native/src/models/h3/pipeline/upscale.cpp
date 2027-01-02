@@ -499,6 +499,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   const WindowPlanChoice wchoice2 = plan_h3_windows(opts, model, g2, pack2, s.refmod_blocks, attn2, steps2,
                                                     eff2.cfg_scale, !opts.dwd_adapter.empty(), false);
   s.two_stage.stage2_windows = wchoice2.plan.is_windowed() ? int(wchoice2.plan.windows.size()) : 1;
+  const std::vector<float> sigmas2 = engine::effective_sigmas(pack2);
   engine::check_render_compat(
       g2, wchoice2.plan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
@@ -511,7 +512,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .audio_window = pack2.audio_window,
        .sampler = pack2.sampler,
        .window_blend = opts.window_blend,
-       .steps = steps2,
+       .sigmas = sigmas2,
        .guide_clips = opts.guide_clips});
 }
 

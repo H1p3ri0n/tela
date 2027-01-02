@@ -1284,7 +1284,10 @@ class Magi2Pipeline final : public engine::Pipeline {
     const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     const window::Quantum win_q = window_quantum(static_cast<double>(req.fps));
     const window::Schedule win_sched =
-        window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas);
+        window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas, sched.video_ts);
+    const float carry_sigma_v = window::carry_sigma(sched.video_ts, win_sched.seq_steps);
+    const bool need_carry_prefix_aug =
+        window::needs_carry_prefix_aug(win_sched.seq_steps, carry_sigma_v, extras_.prefix_noise_aug);
     const plan::Settings reuse_cfg = reuse_only_settings(eff_attention);
     const plan::ModelDims plan_dims{
         .blocks = cfg_.num_layers,
@@ -1369,7 +1372,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           .max_total_rows = static_cast<std::size_t>(cand_max_rows),
           .plan_state_bytes = cand_plan_state_b,
           .is_windowed = is_windowed_cand,
-          .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
+          .need_prefix_aug = need_carry_prefix_aug,
           .need_uncond = need_uncond,
           .uncond_text_bf16_elems = checked::mul(static_cast<std::size_t>(probed_uncond_tokens),
                                                  static_cast<std::size_t>(cfg_.text_in_channels)),
@@ -1462,9 +1465,15 @@ class Magi2Pipeline final : public engine::Pipeline {
       VramPlan win_vp{};
       for (int attempt = 0; attempt < 2; ++attempt) {
         if (win_plan.auto_windowed) {
-          log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f}", lat_t,
-                                    win_plan.window_t, win_plan.windows.size(),
-                                    static_cast<double>(win_plan.est_single_pass_bytes) / (1024.0 * 1024.0)));
+          log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f} carry_sigma={:.3f}",
+                                    lat_t, win_plan.window_t, win_plan.windows.size(),
+                                    static_cast<double>(win_plan.est_single_pass_bytes) / (1024.0 * 1024.0),
+                                    carry_sigma_v));
+        } else if (attempt == 0) {
+          log("window", std::format("explicit total_t={} -> win_t={} windows={} blend={} seq_steps={}/{} carry_sigma={:.3f}",
+                                    lat_t, win_plan.window_t, win_plan.windows.size(),
+                                    window::format_blend(extras_.window_blend), win_sched.seq_steps, eff_steps,
+                                    carry_sigma_v));
         }
 
         const window::PromptBeats beats =
@@ -1582,7 +1591,7 @@ class Magi2Pipeline final : public engine::Pipeline {
             .cond_rows = static_cast<std::size_t>(max_w_rows),
             .max_total_rows = static_cast<std::size_t>(max_w_rows),
             .is_windowed = true,
-            .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
+            .need_prefix_aug = need_carry_prefix_aug,
             .need_uncond = need_uncond,
             .uncond_text_bf16_elems = win_uncond_text,
             .uncond_rows = static_cast<std::size_t>(max_w_rows),
@@ -1667,6 +1676,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       wreq.denoise = extras_.denoise;
       wreq.cfg_scale = eff_cfg_scale;
       wreq.prefix_noise_aug = extras_.prefix_noise_aug;
+      wreq.seed = req.seed;
       wreq.is_window_rope_global = extras_.is_window_rope_global;
       wreq.attention = eff_attention;
       wreq.has_dub = has_dub;

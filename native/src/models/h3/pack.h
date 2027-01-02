@@ -31,7 +31,9 @@ using WindowSchedule = window::Schedule;
 
 int snap_window_tokens(int frames);
 int snap_carry_tokens(int frames);
-WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide);
+std::vector<float> effective_sigmas(const PackSettings& settings);
+WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide,
+                                       std::span<const float> sigmas = {});
 
 int window_pixel_frames(int latent_t);
 int window_audio_ticks(int latent_t);
@@ -79,7 +81,7 @@ struct RenderCompat {
   AudioWindow audio_window{};
   model::Sampler sampler = model::Sampler::lcm;
   WindowBlend window_blend{};
-  int steps = 0;
+  std::span<const float> sigmas = {};
   int stop_after_step = 0;
   bool has_guidance = false;
   std::span<const engine::GuideClipSpec> guide_clips = {};

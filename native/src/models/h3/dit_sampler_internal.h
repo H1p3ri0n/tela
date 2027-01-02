@@ -124,6 +124,15 @@ struct StepHistory {
 void mask_input_at(const Request& request, const Latents& latents, const EvalPoint& eval, const float* x, float* x_in,
                    cudaStream_t stream);
 
+void stamp_phase1_video_mask(float* mask_video, int win_t, int hw, PinSpan pin_video);
+void fill_phase1_carry_noise(float* noise_video, std::span<const float> base_mask, int win_t, int hw, PinSpan pin_video,
+                             std::uint64_t seed, int window_index);
+void copy_phase1_video_carry(const float* src_latent, float* clean_dst, float* noise_dst, const float* base_mask_dev,
+                             float* scratch_x_in, int win_t, int hw, int src_t_begin, PinSpan pin_video,
+                             bool has_video_mask, float carry_sigma, cudaStream_t stream);
+void restore_phase1_carry_x(float* x_dev, const float* clean_dev, const float* mask_dev, float* scratch_x_in,
+                            int win_t, int hw, PinSpan pin_video, bool has_video_mask, cudaStream_t stream);
+
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 

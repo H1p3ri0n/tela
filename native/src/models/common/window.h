@@ -13,6 +13,9 @@
 
 namespace tela::window {
 
+inline constexpr float k_warmup_target_sigma = 0.50f;
+inline constexpr float k_open_mask_threshold = 1.f - 1e-3f;
+
 struct Quantum {
   int base_tokens = 1;
   int stride_tokens = 1;
@@ -126,7 +129,31 @@ constexpr bool scope_includes(std::uint64_t mask, int wi) noexcept {
   return wi < 64 && ((mask >> static_cast<unsigned>(wi)) & std::uint64_t{1}) != 0;
 }
 
-Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps, bool has_guide);
+Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps, bool has_guide,
+                          std::span<const float> sigmas = {});
+
+inline float carry_sigma(std::span<const float> sigmas, int seq_steps) noexcept {
+  if (sigmas.size() < 2u || seq_steps <= 0 || static_cast<std::size_t>(seq_steps) >= sigmas.size() - 1u) return 0.f;
+  const float sigma = sigmas[static_cast<std::size_t>(seq_steps)];
+  return (std::isfinite(sigma) && sigma > 0.f) ? std::clamp(sigma, 0.f, 1.f) : 0.f;
+}
+
+inline float pin_sigma(float carry_sigma_value, float prefix_noise_aug, float step_sigma) noexcept {
+  const float safe_step_sigma =
+      (std::isfinite(step_sigma) && step_sigma > 0.f) ? std::clamp(step_sigma, 0.f, 1.f) : 0.f;
+  if (std::isfinite(carry_sigma_value) && carry_sigma_value > 0.f)
+    return std::min(std::clamp(carry_sigma_value, 0.f, 1.f), safe_step_sigma);
+  if (std::isfinite(prefix_noise_aug) && prefix_noise_aug > 0.f)
+    return std::min(std::clamp(prefix_noise_aug, 0.f, 1.f), safe_step_sigma);
+  return 0.f;
+}
+
+inline bool needs_carry_prefix_aug(int seq_steps, float carry_sigma_value, float prefix_noise_aug) noexcept {
+  return seq_steps > 0 && !(std::isfinite(carry_sigma_value) && carry_sigma_value > 0.f) &&
+         std::isfinite(prefix_noise_aug) && prefix_noise_aug > 0.f;
+}
+
+void fill_carry_noise(std::span<float> dst, std::uint64_t seed, int window_index);
 
 constexpr PinSpan carry_span(int held, int carry) noexcept {
   const int safe_held = held > 0 ? held : 0;
