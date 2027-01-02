@@ -707,7 +707,8 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
     deferred_dit_bytes = vram::sat_add(non_block, vram::sat_add(one_block, one_block));
     if (!opts.controlnet.path.empty()) {
       deferred_dit_bytes = vram::sat_add(
-          deferred_dit_bytes, model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights));
+          deferred_dit_bytes,
+          model::controlnet::deferred_estimate_bytes(opts.controlnet.path, model.profile.precision.weights));
     }
   }
   const bool has_cond_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),

@@ -176,8 +176,15 @@ ControlHeader probe(const Safetensors& file, const std::filesystem::path& path) 
   return header;
 }
 
-std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format) {
-  const Safetensors file(path);
+namespace {
+
+struct ControlFootprint {
+  std::size_t blocks = 0;
+  std::size_t per_block = 0;
+  std::size_t shared = 0;
+};
+
+ControlFootprint footprint_of(const Safetensors& file, const std::filesystem::path& path, linear::Format format) {
   const ControlHeader header = probe(file, path);
   std::size_t per_block = detail::block_header_bytes(header.curve_dim) +
                           round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
@@ -188,7 +195,21 @@ std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format for
       round_up(linear::weight_bytes(linear::Format::bf16, hidden, hidden), std::size_t(256)) +
       round_up(std::size_t(hidden) * video_in * sizeof(bf16), std::size_t(256)) +
       2 * round_up(std::size_t(hidden) * sizeof(float), std::size_t(256));
-  return std::size_t(header.blocks) * per_block + shared;
+  return {std::size_t(header.blocks), per_block, shared};
+}
+
+}  // namespace
+
+std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format) {
+  const Safetensors file(path);
+  const ControlFootprint fp = footprint_of(file, path, format);
+  return fp.blocks * fp.per_block + fp.shared;
+}
+
+std::size_t deferred_estimate_bytes(const std::filesystem::path& path, linear::Format format, int ring_slots) {
+  const Safetensors file(path);
+  const ControlFootprint fp = footprint_of(file, path, format);
+  return deferred_bytes(fp.blocks, fp.per_block, fp.shared, ring_slots);
 }
 
 bool needs_conversion(const std::filesystem::path& path, linear::Format format) {

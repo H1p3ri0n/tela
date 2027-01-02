@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/heap.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -9,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +73,14 @@ namespace controlnet {
 
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path);
 std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format);
+
+inline constexpr std::size_t deferred_bytes(std::size_t blocks, std::size_t per_block, std::size_t shared,
+                                            int ring_slots = 2) noexcept {
+  if (blocks == 0) return shared;
+  const std::size_t slots = std::min<std::size_t>(std::size_t(ring_slots < 1 ? 1 : ring_slots), blocks);
+  return vram::sat_add(shared, vram::sat_mul(slots, per_block));
+}
+std::size_t deferred_estimate_bytes(const std::filesystem::path& path, linear::Format format, int ring_slots = 2);
 bool needs_conversion(const std::filesystem::path& path, linear::Format format);
 std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
                                  const std::filesystem::path& spill_dir = {});
